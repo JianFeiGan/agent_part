@@ -15,8 +15,11 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from src.agents.listing_amazon_adapter import AmazonAdapter
+from src.agents.listing_ebay_adapter import EbayAdapter
 from src.agents.listing_platform_adapter import AdapterRegistry, PushResult
 from src.agents.listing_push_service import ListingPushService
+from src.agents.listing_shopify_adapter import ShopifyAdapter
 from src.models.listing import (
     AssetPackage,
     CopywritingPackage,
@@ -311,3 +314,19 @@ class TestMaxConcurrent:
         )
 
         assert results["amazon"].success is True
+
+
+class TestDefaultAdapterRegistration:
+    """默认推送服务自带三个平台适配器。"""
+
+    def test_default_registry_registers_all_platforms(self) -> None:
+        """不传 registry 时，全局注册表应已登记三个平台的真实适配器。"""
+        registry = AdapterRegistry()
+        registry._adapters = {}
+        registry._instances = {}
+
+        ListingPushService()
+
+        assert isinstance(registry.get(Platform.AMAZON), AmazonAdapter)
+        assert isinstance(registry.get(Platform.EBAY), EbayAdapter)
+        assert isinstance(registry.get(Platform.SHOPIFY), ShopifyAdapter)
