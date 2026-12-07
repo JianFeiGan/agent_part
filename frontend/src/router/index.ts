@@ -71,6 +71,15 @@ const routes: RouteRecordRaw[] = [
         }
       },
       {
+        path: 'assets',
+        name: 'Assets',
+        component: () => import('@/views/assets/index.vue'),
+        meta: {
+          title: '资产库',
+          icon: 'Files'
+        }
+      },
+      {
         path: 'knowledge',
         name: 'Knowledge',
         component: () => import('@/views/knowledge/index.vue'),

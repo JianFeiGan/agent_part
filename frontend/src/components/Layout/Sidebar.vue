@@ -53,12 +53,16 @@
         </el-menu-item>
       </el-sub-menu>
 
+      <el-menu-item index="/assets">
+        <el-icon><Files /></el-icon>
+        <template #title>资产库</template>
+      </el-menu-item>
+
       <el-sub-menu index="knowledge">
         <template #title>
           <el-icon><Collection /></el-icon>
           <span>知识库</span>
-        </template>
-        <el-menu-item index="/knowledge">
+        </template>        <el-menu-item index="/knowledge">
           <el-icon><Folder /></el-icon>
           <template #title>文档管理</template>
         </el-menu-item>
