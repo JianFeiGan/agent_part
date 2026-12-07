@@ -60,6 +60,19 @@
         >
         <el-table-column prop="product_id" label="商品ID" width="180" />
         <el-table-column prop="name" label="商品名称" min-width="200" show-overflow-tooltip />
+        <el-table-column label="原图" width="90">
+          <template #default="{ row }: { row: Product }">
+            <el-image
+              v-if="row.existing_images?.length"
+              :src="row.existing_images[0]"
+              :preview-src-list="row.existing_images"
+              preview-teleported
+              fit="cover"
+              style="width: 48px; height: 48px;"
+            />
+            <span v-else>—</span>
+          </template>
+        </el-table-column>
         <el-table-column prop="category" label="分类" width="120">
           <template #default="{ row }: { row: Product }">
             {{ ProductCategoryLabels[row.category] || row.category }}
