@@ -51,6 +51,8 @@ export interface ListingTaskResponse {
   product_sku: string
   target_platforms: string[]
   status: TaskStatus
+  /** 一键刊登时是否复用了已有未终态任务 */
+  reused?: boolean
 }
 
 export interface ComplianceIssueResponse {
