@@ -76,7 +76,16 @@
         <!-- 资产结果：完成态优先可见 -->
         <el-card v-if="isTerminal" class="results-card" shadow="never">
           <template #header>
-            <span>生成结果</span>
+            <div class="results-header">
+              <span>生成结果</span>
+              <el-button
+                v-if="store.taskDetail?.status === TaskStatus.COMPLETED"
+                type="primary"
+                @click="openListingDialog"
+              >
+                一键刊登
+              </el-button>
+            </div>
           </template>
 
           <div v-if="!hasAssets" class="asset-empty">
@@ -132,6 +141,42 @@
           </template>
         </el-card>
 
+        <!-- 一键刊登：目标平台由用户当场多选，不设默认值 -->
+        <el-dialog
+          v-model="listingDialogVisible"
+          title="一键刊登"
+          width="420px"
+          :close-on-click-modal="!listingSubmitting"
+        >
+          <el-form label-width="90px">
+            <el-form-item label="目标平台" required>
+              <el-checkbox-group v-model="selectedPlatforms">
+                <el-checkbox
+                  v-for="option in listingPlatformOptions"
+                  :key="option.value"
+                  :value="option.value"
+                >
+                  {{ option.label }}
+                </el-checkbox>
+              </el-checkbox-group>
+            </el-form-item>
+          </el-form>
+          <p class="listing-tip">目标平台决定刊登规格，请按实际渠道选择。</p>
+          <template #footer>
+            <el-button :disabled="listingSubmitting" @click="listingDialogVisible = false">
+              取消
+            </el-button>
+            <el-button
+              type="primary"
+              :loading="listingSubmitting"
+              :disabled="selectedPlatforms.length === 0"
+              @click="submitListing"
+            >
+              创建刊登任务
+            </el-button>
+          </template>
+        </el-dialog>
+
         <!-- 二级诊断：默认折叠（v-if 未展开不挂载，避免 G6 在隐藏容器初始化） -->
         <el-card v-if="showDiagnostics" class="diagnostics-card" shadow="never">
           <template #header>
@@ -156,6 +201,8 @@ import { ref, computed } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { cancelTask } from '@/api/tasks'
+import { createListingTaskFromVisual } from '@/api/listing'
+import type { Platform } from '@/types/listing'
 import { useWorkbenchStore } from '@/stores/workbench'
 import { useTaskStatusCoordinator } from '@/composables/useTaskStatusCoordinator'
 import { downloadFile } from '@/utils/download'
@@ -178,6 +225,42 @@ const taskId = route.params.id as string
 
 const showDiagnostics = ref(false)
 const loadError = ref(false)
+
+// 一键刊登弹窗状态
+const listingDialogVisible = ref(false)
+const listingSubmitting = ref(false)
+const selectedPlatforms = ref<Platform[]>([])
+const listingPlatformOptions: Array<{ label: string; value: Platform }> = [
+  { label: 'Amazon', value: 'amazon' },
+  { label: 'eBay', value: 'ebay' },
+  { label: 'Shopify', value: 'shopify' }
+]
+
+function openListingDialog(): void {
+  selectedPlatforms.value = []
+  listingDialogVisible.value = true
+}
+
+/** 创建（或复用）刊登任务后跳转刊登任务详情。 */
+async function submitListing(): Promise<void> {
+  const productId = store.taskDetail?.product_id
+  if (!productId || selectedPlatforms.value.length === 0) return
+  listingSubmitting.value = true
+  try {
+    const res = await createListingTaskFromVisual({
+      product_id: productId,
+      target_platforms: selectedPlatforms.value
+    })
+    const task = res.data.data
+    ElMessage.success(task.reused ? '已复用进行中的刊登任务' : '刊登任务已创建')
+    listingDialogVisible.value = false
+    router.push(`/listing/tasks/${task.task_id}`)
+  } catch {
+    // 错误提示由 axios 拦截器统一处理
+  } finally {
+    listingSubmitting.value = false
+  }
+}
 
 const { connectionLabel, connectionMode } = useTaskStatusCoordinator(taskId, {
   onFirstLoadError: () => {
@@ -277,6 +360,16 @@ async function handleCancel() {
   display: flex;
   justify-content: space-between;
   align-items: center;
+}
+.results-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+.listing-tip {
+  margin: 0;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
 }
 .overview-grid {
   display: grid;

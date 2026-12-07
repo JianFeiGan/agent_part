@@ -46,6 +46,12 @@ export interface CreateListingTaskRequest {
   target_platforms: Platform[]
 }
 
+/** 基于视觉生成商品创建刊登任务（一键刊登） */
+export interface FromVisualListingTaskRequest {
+  product_id: string
+  target_platforms: Platform[]
+}
+
 export interface ListingTaskResponse {
   task_id: number
   product_sku: string
