@@ -18,6 +18,7 @@ import type {
   PushListingRequest,
   PushResponse,
   PushResultResponse,
+  ResumePushRequest,
 } from '@/types/listing'
 import type { ApiResponse } from '@/types/api'
 
@@ -59,6 +60,14 @@ export function getComplianceReport(taskId: number) {
 export function pushListing(taskId: number, data?: PushListingRequest) {
   return http.post<ApiResponse<PushResponse>>(
     `/listing/tasks/${taskId}/push`,
+    data
+  )
+}
+
+/** 人工审核放行并推送（reviewing 任务的被阻断平台） */
+export function resumePush(taskId: number, data?: ResumePushRequest) {
+  return http.post<ApiResponse<PushResponse>>(
+    `/listing/tasks/${taskId}/resume-push`,
     data
   )
 }
