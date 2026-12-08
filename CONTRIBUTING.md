@@ -40,7 +40,7 @@
 
 ### 方式一：本地开发（推荐日常开发）
 
-**前置要求：** Python 3.11+、[uv](https://docs.astral.sh/uv/)、Node.js 20+、PostgreSQL 16（含 pgvector 扩展）、Redis 6+
+**前置要求：** Python 3.11+、[uv](https://docs.astral.sh/uv/)、Node.js 24+、PostgreSQL 16（含 pgvector 扩展）、Redis 6+
 
 ```bash
 # 1. 克隆仓库

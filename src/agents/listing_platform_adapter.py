@@ -264,6 +264,48 @@ class AdapterRegistry:
         self._adapters[platform] = adapter_class
         self._instances.pop(platform, None)
 
+    def ensure_registered(
+        self,
+        platform: Platform,
+        adapter_class: type[BasePlatformAdapter],
+    ) -> None:
+        """确保平台已登记适配器类，已登记时保持不变。
+
+        与 ``register`` 不同，不会丢弃已缓存的实例（保留令牌与凭证）。
+
+        Args:
+            platform: 平台枚举。
+            adapter_class: 适配器类。
+        """
+        if platform not in self._adapters:
+            self._adapters[platform] = adapter_class
+
+    def create(
+        self,
+        platform: Platform,
+        config: dict[str, Any] | None,
+        push_config: PushConfig | None = None,
+    ) -> BasePlatformAdapter:
+        """按给定配置构造一次性适配器实例，不写入缓存。
+
+        用于按租户凭证推送：实例生命周期与一次推送调用对齐，
+        不会在进程内留下可被其他租户复用的凭证。
+
+        Args:
+            platform: 平台枚举。
+            config: 平台凭证配置。
+            push_config: 可选的推送配置。
+
+        Returns:
+            适配器实例。
+
+        Raises:
+            KeyError: 平台未注册。
+        """
+        if platform not in self._adapters:
+            raise KeyError(f"Platform {platform.value} not registered")
+        return self._adapters[platform](config=config, push_config=push_config)
+
     def get(
         self,
         platform: Platform,

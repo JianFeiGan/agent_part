@@ -91,6 +91,10 @@
           </el-select>
         </el-form-item>
 
+        <el-form-item label="商品原图">
+          <SourceImageUploader v-model="sourceImages" :product-id="productId" />
+        </el-form-item>
+
         <el-form-item>
           <el-button type="primary" :loading="submitting" @click="handleSubmit">
             保存
@@ -110,6 +114,7 @@ import type { FormInstance, FormRules } from 'element-plus'
 import { ProductCategoryLabels } from '@/types/product'
 import type { ProductUpdateRequest } from '@/types/product'
 import { getProductById, updateProduct } from '@/api/products'
+import SourceImageUploader from '@/components/products/SourceImageUploader.vue'
 
 /**
  * 编辑商品页面
@@ -127,6 +132,9 @@ const submitting = ref(false)
 
 // 表单引用
 const formRef = ref<FormInstance>()
+
+// 商品原图 URL 列表（编辑场景选中即上传）
+const sourceImages = ref<string[]>([])
 
 // 表单数据
 const formData = reactive<ProductUpdateRequest>({
@@ -166,6 +174,7 @@ const loadProduct = async () => {
       target_audience: product.target_audience || [],
       tags: product.tags || []
     })
+    sourceImages.value = product.existing_images || []
   } catch (error) {
     console.error('加载商品详情失败:', error)
   } finally {
@@ -181,7 +190,7 @@ const handleSubmit = async () => {
     await formRef.value.validate()
     submitting.value = true
 
-    await updateProduct(productId, formData)
+    await updateProduct(productId, { ...formData, existing_images: sourceImages.value })
     ElMessage.success('商品更新成功')
     router.push('/products')
   } catch {

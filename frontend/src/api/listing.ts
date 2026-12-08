@@ -12,12 +12,14 @@ import type {
   AdapterConfigUpdate,
   ComplianceReportResponse,
   CreateListingTaskRequest,
+  FromVisualListingTaskRequest,
   ListingTaskResponse,
   ProductImportRequest,
   ProductResponse,
   PushListingRequest,
   PushResponse,
   PushResultResponse,
+  ResumePushRequest,
 } from '@/types/listing'
 import type { ApiResponse } from '@/types/api'
 
@@ -34,6 +36,11 @@ export function listProducts() {
 /** 创建刊登任务 */
 export function createTask(data: CreateListingTaskRequest) {
   return http.post<ApiResponse<ListingTaskResponse>>('/listing/tasks', data)
+}
+
+/** 基于视觉生成商品创建刊登任务（一键刊登，任务级幂等） */
+export function createListingTaskFromVisual(data: FromVisualListingTaskRequest) {
+  return http.post<ApiResponse<ListingTaskResponse>>('/listing/tasks/from-visual', data)
 }
 
 /** 获取任务列表 */
@@ -59,6 +66,14 @@ export function getComplianceReport(taskId: number) {
 export function pushListing(taskId: number, data?: PushListingRequest) {
   return http.post<ApiResponse<PushResponse>>(
     `/listing/tasks/${taskId}/push`,
+    data
+  )
+}
+
+/** 人工审核放行并推送（reviewing 任务的被阻断平台） */
+export function resumePush(taskId: number, data?: ResumePushRequest) {
+  return http.post<ApiResponse<PushResponse>>(
+    `/listing/tasks/${taskId}/resume-push`,
     data
   )
 }

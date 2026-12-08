@@ -686,3 +686,17 @@ gunicorn main:app -w 4 -k uvicorn.workers.UvicornWorker -b 0.0.0.0:8000
 - [可灵 AI API](https://platform.klingai.com/)
 - [FastAPI 文档](https://fastapi.tiangolo.com/)
 - [uv 文档](https://docs.astral.sh/uv/)
+
+## Agent skills
+
+### Issue tracker
+
+GitHub Issues 是本仓库的 issue tracker，通过 `gh` CLI 读写。See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+使用五类默认 triage 标签：`needs-triage`、`needs-info`、`ready-for-agent`、`ready-for-human`、`wontfix`。See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+单上下文布局：根目录 `CONTEXT.md` 与 `docs/adr/`。See `docs/agents/domain.md`.

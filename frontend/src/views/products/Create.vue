@@ -87,6 +87,13 @@
           </el-select>
         </el-form-item>
 
+        <el-form-item label="商品原图">
+          <div>
+            <SourceImageUploader ref="uploaderRef" v-model="sourceImages" />
+            <div class="form-tip">原图作为视觉生成的参考输入，可选上传</div>
+          </div>
+        </el-form-item>
+
         <el-form-item>
           <el-button type="primary" :loading="submitting" @click="handleSubmit">
             创建商品
@@ -105,7 +112,8 @@ import { ElMessage } from 'element-plus'
 import type { FormInstance, FormRules } from 'element-plus'
 import { ProductCategoryLabels, ProductCategory } from '@/types/product'
 import type { ProductCreateRequest } from '@/types/product'
-import { createProduct } from '@/api/products'
+import { createProduct, updateProduct } from '@/api/products'
+import SourceImageUploader from '@/components/products/SourceImageUploader.vue'
 
 /**
  * 创建商品页面
@@ -115,6 +123,12 @@ const router = useRouter()
 
 // 表单引用
 const formRef = ref<FormInstance>()
+
+// 商品原图上传控件引用（创建成功后才拿到 product_id，需主动触发上传）
+const uploaderRef = ref<InstanceType<typeof SourceImageUploader> | null>(null)
+
+// 商品原图 URL 列表
+const sourceImages = ref<string[]>([])
 
 // 提交状态
 const submitting = ref(false)
@@ -158,11 +172,22 @@ const handleSubmit = async () => {
     await formRef.value.validate()
     submitting.value = true
 
-    await createProduct(formData)
-    ElMessage.success('商品创建成功')
-    router.push('/products')
+    const created = await createProduct({ ...formData, existing_images: sourceImages.value })
+
+    // 商品已落库后才拿到 product_id：先上传暂存原图，再回写商品
+    try {
+      await uploaderRef.value?.uploadStaged(created.product_id)
+      if (sourceImages.value.length > 0) {
+        await updateProduct(created.product_id, { existing_images: sourceImages.value })
+      }
+      ElMessage.success('商品创建成功')
+      router.push('/products')
+    } catch {
+      // 原图上传失败由拦截器统一提示；商品已创建，转入编辑页可重试
+      router.push(`/products/${created.product_id}/edit`)
+    }
   } catch {
-    // 验证失败
+    // 验证或创建失败
   } finally {
     submitting.value = false
   }
@@ -177,5 +202,11 @@ const handleCancel = () => {
 <style scoped>
 .product-create {
   padding: 0;
+}
+
+.form-tip {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
 }
 </style>

@@ -46,11 +46,19 @@ export interface CreateListingTaskRequest {
   target_platforms: Platform[]
 }
 
+/** 基于视觉生成商品创建刊登任务（一键刊登） */
+export interface FromVisualListingTaskRequest {
+  product_id: string
+  target_platforms: Platform[]
+}
+
 export interface ListingTaskResponse {
   task_id: number
   product_sku: string
   target_platforms: string[]
   status: TaskStatus
+  /** 一键刊登时是否复用了已有未终态任务 */
+  reused?: boolean
 }
 
 export interface ComplianceIssueResponse {
@@ -70,6 +78,11 @@ export interface ComplianceReportResponse {
 }
 
 export interface PushListingRequest {
+  platforms?: Platform[]
+}
+
+/** 人工审核放行：显式列出的被阻断平台仍会推送 */
+export interface ResumePushRequest {
   platforms?: Platform[]
 }
 

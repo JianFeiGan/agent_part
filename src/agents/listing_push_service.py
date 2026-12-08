@@ -11,8 +11,14 @@ Description:
 
 import asyncio
 import logging
+from typing import Any
 
-from src.agents.listing_platform_adapter import AdapterRegistry, PushConfig, PushResult
+from src.agents.listing_platform_adapter import (
+    AdapterRegistry,
+    BasePlatformAdapter,
+    PushConfig,
+    PushResult,
+)
 from src.models.listing import (
     AssetPackage,
     CopywritingPackage,
@@ -25,6 +31,23 @@ logger = logging.getLogger(__name__)
 
 # 默认最大并发推送数
 DEFAULT_MAX_CONCURRENT = 5
+
+
+def default_adapter_classes() -> dict[Platform, type[BasePlatformAdapter]]:
+    """返回默认平台的适配器类映射。
+
+    Returns:
+        平台到适配器类的映射。
+    """
+    from src.agents.listing_amazon_adapter import AmazonAdapter
+    from src.agents.listing_ebay_adapter import EbayAdapter
+    from src.agents.listing_shopify_adapter import ShopifyAdapter
+
+    return {
+        Platform.AMAZON: AmazonAdapter,
+        Platform.EBAY: EbayAdapter,
+        Platform.SHOPIFY: ShopifyAdapter,
+    }
 
 
 class ListingPushService:
@@ -46,10 +69,15 @@ class ListingPushService:
         """初始化推送服务。
 
         Args:
-            registry: 适配器注册表，默认使用全局单例。
+            registry: 适配器注册表，默认使用全局单例并登记默认平台适配器。
             max_concurrent: 最大并发推送数。
         """
-        self._registry = registry or AdapterRegistry()
+        if registry is None:
+            self._registry = AdapterRegistry()
+            for platform, adapter_class in default_adapter_classes().items():
+                self._registry.ensure_registered(platform, adapter_class)
+        else:
+            self._registry = registry
         self._max_concurrent = max_concurrent
 
     async def push_to_platforms(
@@ -59,6 +87,7 @@ class ListingPushService:
         copywriting_packages: dict[Platform, CopywritingPackage],
         task: ListingTask,
         push_config: PushConfig | None = None,
+        configs: dict[Platform, dict[str, Any] | None] | None = None,
     ) -> dict[str, PushResult]:
         """并行推送到多个平台。
 
@@ -70,6 +99,7 @@ class ListingPushService:
             copywriting_packages: 各平台的文案包。
             task: 刊登任务。
             push_config: 可选的推送配置。
+            configs: 各平台租户凭证；提供时按凭证构造一次性适配器实例。
 
         Returns:
             各平台推送结果 {platform_name: PushResult}。
@@ -81,7 +111,10 @@ class ListingPushService:
             """推送单个平台。"""
             async with semaphore:
                 try:
-                    adapter = self._registry.get(platform, push_config=push_config)
+                    if configs is not None and platform in configs:
+                        adapter = self._registry.create(platform, configs[platform], push_config)
+                    else:
+                        adapter = self._registry.get(platform, push_config=push_config)
                     asset_pkg = asset_packages.get(platform)
                     copy_pkg = copywriting_packages.get(platform)
 
@@ -138,6 +171,7 @@ class ListingPushService:
         task: ListingTask,
         previous_results: dict[str, PushResult],
         push_config: PushConfig | None = None,
+        configs: dict[Platform, dict[str, Any] | None] | None = None,
     ) -> dict[str, PushResult]:
         """重试非 PERMANENT 错误的平台。
 
@@ -150,6 +184,7 @@ class ListingPushService:
             task: 刊登任务。
             previous_results: 上次推送结果。
             push_config: 可选的推送配置。
+            configs: 各平台租户凭证。
 
         Returns:
             更新后的推送结果（包含重试结果）。
@@ -174,6 +209,7 @@ class ListingPushService:
             copywriting_packages=copywriting_packages,
             task=retry_task,
             push_config=push_config,
+            configs=configs,
         )
 
         # 合并结果

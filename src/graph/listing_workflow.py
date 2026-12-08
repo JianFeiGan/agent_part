@@ -273,6 +273,7 @@ class ListingWorkflow:
         platforms: list[Platform],
         task_id: int | None,
         tenant_id: str,
+        adapter_configs: dict[Platform, dict[str, Any] | None] | None = None,
     ) -> dict[str, Any]:
         """推送指定平台：失败后自动重试一次非永久错误，并按需持久化结果。
 
@@ -283,6 +284,7 @@ class ListingWorkflow:
             platforms: 本次要推送的平台。
             task_id: 关联任务 ID（None 时跳过持久化）。
             tenant_id: 租户 ID。
+            adapter_configs: 各平台租户凭证；提供时按凭证构造一次性适配器。
 
         Returns:
             各平台推送结果 {platform_name: PushResult}。
@@ -300,6 +302,7 @@ class ListingWorkflow:
             asset_packages=asset_packages,
             copywriting_packages=copywriting_packages,
             task=task,
+            configs=adapter_configs,
         )
 
         # 对非永久性错误自动重试一次（retry_failed 内部排除 PERMANENT_ERROR）
@@ -312,6 +315,7 @@ class ListingWorkflow:
                 copywriting_packages=copywriting_packages,
                 task=task,
                 previous_results=results,
+                configs=adapter_configs,
             )
 
         if task_id is not None:
@@ -397,6 +401,7 @@ class ListingWorkflow:
         task_id: int,
         tenant_id: str,
         platforms: list[Platform],
+        adapter_configs: dict[Platform, dict[str, Any] | None] | None = None,
     ) -> dict[str, Any]:
         """人工审核后恢复推送。
 
@@ -410,6 +415,7 @@ class ListingWorkflow:
             task_id: 刊登任务 ID。
             tenant_id: 租户 ID。
             platforms: 本次要推送的平台（须为目标平台子集）。
+            adapter_configs: 各平台租户凭证；提供时按凭证构造一次性适配器。
 
         Returns:
             {"push_results": dict[str, PushResult], "final_status": str}
@@ -462,6 +468,7 @@ class ListingWorkflow:
             platforms=push_set,
             task_id=task_id,
             tenant_id=tenant_id,
+            adapter_configs=adapter_configs,
         )
 
         # 终态基于任务累计推送结果（含历史成功）

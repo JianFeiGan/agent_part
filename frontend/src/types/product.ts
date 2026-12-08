@@ -102,6 +102,16 @@ export interface ProductUpdateRequest {
 }
 
 /**
+ * 商品原图上传结果
+ */
+export interface UploadedProductImage {
+  url: string
+  asset_id: number
+  size: number
+  content_type: string
+}
+
+/**
  * 商品查询参数
  */
 export interface ProductQueryParams {
