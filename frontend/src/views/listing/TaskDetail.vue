@@ -27,12 +27,27 @@
           </el-tag>
         </el-descriptions-item>
       </el-descriptions>
+
+      <el-alert
+        v-if="blockedPlatforms.length"
+        class="blocked-alert"
+        type="error"
+        show-icon
+        :closable="false"
+        :title="`被阻断平台：${blockedPlatforms.join('、')}`"
+        description="这些平台未通过合规检查，需人工审核后放行推送。"
+      />
     </el-card>
 
     <!-- 合规报告 -->
     <el-card v-if="complianceReports" style="margin-top: 20px">
       <template #header>
-        <span>合规报告</span>
+        <div class="card-header">
+          <span>合规报告</span>
+          <el-button v-if="isReviewing" type="warning" @click="releaseDialogVisible = true">
+            审核通过并推送
+          </el-button>
+        </div>
       </template>
 
       <el-tabs>
@@ -143,19 +158,39 @@
         <el-table-column prop="error" label="错误信息" />
       </el-table>
     </el-card>
+
+    <!-- 人工放行：被阻断平台仍需用户明确确认 -->
+    <el-dialog v-model="releaseDialogVisible" title="人工放行并推送" width="480px">
+      <p>以下平台未通过合规检查：</p>
+      <div class="blocked-tags">
+        <el-tag v-for="p in blockedPlatforms" :key="p" type="danger">{{ p }}</el-tag>
+      </div>
+      <p class="release-warning">
+        放行后仍会将这些平台的商品推送至渠道，请确认已完成人工审核。
+      </p>
+      <template #footer>
+        <el-button :disabled="releasing" @click="releaseDialogVisible = false">取消</el-button>
+        <el-button type="danger" :loading="releasing" @click="confirmRelease">
+          确认放行并推送
+        </el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted } from 'vue'
+import { ref, computed, onMounted } from 'vue'
 import { useRoute } from 'vue-router'
+import { ElMessage } from 'element-plus'
 import {
   getComplianceReport,
   getPushResults,
   listTasks,
+  resumePush,
 } from '@/api/listing'
 import type {
   ComplianceReportResponse,
+  Platform,
   PushResultResponse,
   ListingTaskResponse,
 } from '@/types/listing'
@@ -167,6 +202,20 @@ const complianceReports = ref<Record<string, ComplianceReportResponse> | null>(
   null
 )
 const pushResults = ref<PushResultResponse[] | null>(null)
+
+const releaseDialogVisible = ref(false)
+const releasing = ref(false)
+
+const isReviewing = computed(() => task.value?.status === 'reviewing')
+
+/** 合规结论为 fail 的平台，来源于后端报告而非前端推断。 */
+const blockedPlatforms = computed<Platform[]>(() => {
+  const reports = complianceReports.value
+  if (!reports) return []
+  return Object.entries(reports)
+    .filter(([, report]) => report.overall === 'fail')
+    .map(([platform]) => platform as Platform)
+})
 
 const statusType = (status: string): string => {
   const map: Record<string, string> = {
@@ -180,7 +229,9 @@ const statusType = (status: string): string => {
   return map[status] || 'info'
 }
 
-onMounted(async () => {
+onMounted(loadDetail)
+
+async function loadDetail(): Promise<void> {
   // 获取任务详情
   try {
     const tasksRes = await listTasks()
@@ -204,5 +255,41 @@ onMounted(async () => {
   } catch {
     // 无推送结果
   }
-})
+}
+
+/** 人工放行被阻断平台并推送（后端要求显式人工批准）。 */
+async function confirmRelease(): Promise<void> {
+  releasing.value = true
+  try {
+    const platforms = blockedPlatforms.value
+    await resumePush(taskId, platforms.length ? { platforms } : undefined)
+    ElMessage.success('已放行并推送')
+    releaseDialogVisible.value = false
+    await loadDetail()
+  } catch {
+    // 错误提示由 axios 拦截器统一处理
+  } finally {
+    releasing.value = false
+  }
+}
 </script>
+
+<style scoped>
+.card-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+.blocked-alert {
+  margin-top: 12px;
+}
+.blocked-tags {
+  display: flex;
+  gap: 4px;
+  margin-bottom: 8px;
+}
+.release-warning {
+  color: var(--el-color-danger);
+  font-size: 13px;
+}
+</style>

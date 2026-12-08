@@ -32,7 +32,13 @@
             <el-button size="small" @click="handleCompliance(row.task_id)">
               合规检查
             </el-button>
-            <el-button size="small" type="primary" @click="handlePush(row.task_id)">
+            <el-button
+              size="small"
+              type="primary"
+              :disabled="row.status === 'reviewing'"
+              :title="row.status === 'reviewing' ? '存在合规阻断，请在详情页人工放行' : ''"
+              @click="handlePush(row.task_id)"
+            >
               推送刊登
             </el-button>
             <el-button size="small" @click="$router.push({ name: 'ListingTaskDetail', params: { id: row.task_id } })">

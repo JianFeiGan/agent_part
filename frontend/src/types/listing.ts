@@ -81,6 +81,11 @@ export interface PushListingRequest {
   platforms?: Platform[]
 }
 
+/** 人工审核放行：显式列出的被阻断平台仍会推送 */
+export interface ResumePushRequest {
+  platforms?: Platform[]
+}
+
 export interface PushResultResponse {
   platform: string
   success: boolean
