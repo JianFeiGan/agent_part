@@ -1,5 +1,9 @@
 -- 一键刊登任务级幂等：同一租户同一商品至多一个未终态刊登任务。
--- 幂等迁移：可重复执行。
+-- Description: 为 listing_tasks 建立部分唯一索引，兜底并发创建
+-- 幂等性：使用 IF NOT EXISTS
+-- @author ganjianfei
+-- @version 1.0.0
+-- 2026-12-07
 --
 -- 前置检查（若有输出则先人工清理重复未终态任务，否则建索引会失败）：
 --   SELECT tenant_id, product_sku, COUNT(*)
