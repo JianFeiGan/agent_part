@@ -9,7 +9,8 @@ import type {
   Product,
   ProductCreateRequest,
   ProductUpdateRequest,
-  ProductQueryParams
+  ProductQueryParams,
+  UploadedProductImage
 } from '@/types/product'
 
 const BASE_URL = '/products'
@@ -46,5 +47,21 @@ export async function updateProduct(
 /** 删除商品 */
 export async function deleteProduct(productId: string): Promise<void> {
   const res = await request.delete(`${BASE_URL}/${productId}`)
+  return res.data.data
+}
+
+/**
+ * 上传商品原图。
+ *
+ * 以 multipart 提交文件，后端负责校验、SHA256 去重与落盘；
+ * 重复文件会返回已有资产，不产生重复记录。
+ */
+export async function uploadProductImage(
+  productId: string,
+  file: File
+): Promise<UploadedProductImage> {
+  const form = new FormData()
+  form.append('file', file)
+  const res = await request.post(`${BASE_URL}/${productId}/images`, form)
   return res.data.data
 }

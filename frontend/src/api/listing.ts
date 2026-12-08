@@ -12,6 +12,7 @@ import type {
   AdapterConfigUpdate,
   ComplianceReportResponse,
   CreateListingTaskRequest,
+  FromVisualListingTaskRequest,
   ListingTaskResponse,
   ProductImportRequest,
   ProductResponse,
@@ -34,6 +35,11 @@ export function listProducts() {
 /** 创建刊登任务 */
 export function createTask(data: CreateListingTaskRequest) {
   return http.post<ApiResponse<ListingTaskResponse>>('/listing/tasks', data)
+}
+
+/** 基于视觉生成商品创建刊登任务（一键刊登，任务级幂等） */
+export function createListingTaskFromVisual(data: FromVisualListingTaskRequest) {
+  return http.post<ApiResponse<ListingTaskResponse>>('/listing/tasks/from-visual', data)
 }
 
 /** 获取任务列表 */

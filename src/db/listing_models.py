@@ -21,6 +21,7 @@ from sqlalchemy import (
     Numeric,
     String,
     Text,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -118,6 +119,17 @@ class ListingTaskPO(Base):
         "ComplianceReportPO", back_populates="task"
     )
     push_results: Mapped[list["TaskResultPO"]] = relationship("TaskResultPO", back_populates="task")
+
+    __table_args__ = (
+        # 同一租户同一商品至多一个未终态任务，保证一键刊登的任务级幂等。
+        Index(
+            "uq_listing_tasks_active_per_product",
+            "tenant_id",
+            "product_sku",
+            unique=True,
+            postgresql_where=text("status NOT IN ('completed', 'published', 'partial', 'failed')"),
+        ),
+    )
 
     def __repr__(self) -> str:
         return f"<ListingTaskPO(id={self.id}, product_sku='{self.product_sku}', status='{self.status}')>"

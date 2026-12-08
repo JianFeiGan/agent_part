@@ -5,6 +5,7 @@ import { createPinia, setActivePinia } from 'pinia'
 import ElementPlus from 'element-plus'
 import Workbench from '@/views/tasks/Workbench.vue'
 import { getTaskById } from '@/api/tasks'
+import { createListingTaskFromVisual } from '@/api/listing'
 import { downloadFile } from '@/utils/download'
 import { TaskStatus } from '@/types/task'
 import type { TaskDetail } from '@/types/task'
@@ -25,6 +26,10 @@ vi.mock('@/api/tasks', () => ({
   cancelTask: vi.fn()
 }))
 
+vi.mock('@/api/listing', () => ({
+  createListingTaskFromVisual: vi.fn()
+}))
+
 vi.mock('@/utils/download', () => ({
   downloadFile: vi.fn().mockResolvedValue(undefined)
 }))
@@ -38,6 +43,7 @@ vi.mock('@/components/workbench/AgentDetailPanel.vue', () => ({
 }))
 
 const getTaskByIdMock = vi.mocked(getTaskById)
+const createListingTaskMock = vi.mocked(createListingTaskFromVisual)
 const downloadFileMock = vi.mocked(downloadFile)
 
 async function mountWorkbench() {
@@ -259,5 +265,63 @@ describe('任务工作台：资产结果与下载', () => {
     getTaskByIdMock.mockResolvedValue(makeDetail({ status: TaskStatus.RUNNING, progress: 30 }))
     const { container } = await mountWorkbench()
     expect(container.querySelector('.results-card')).toBeNull()
+  })
+})
+
+describe('任务工作台：一键刊登', () => {
+  it('仅 completed 任务展示一键刊登入口', async () => {
+    getTaskByIdMock
+      .mockResolvedValueOnce(makeDetail({ status: TaskStatus.RUNNING, progress: 45 }))
+      .mockResolvedValueOnce(makeDetail({ status: TaskStatus.COMPLETED, progress: 100 }))
+
+    const running = await mountWorkbench()
+    expect(findButton(running.container, '一键刊登')).toBeUndefined()
+
+    const completed = await mountWorkbench()
+    expect(findButton(completed.container, '一键刊登')).toBeTruthy()
+  })
+
+  it('弹窗多选目标平台，无默认值；提交后创建任务并跳转详情', async () => {
+    getTaskByIdMock.mockResolvedValue(makeDetail({ status: TaskStatus.COMPLETED, progress: 100 }))
+    createListingTaskMock.mockResolvedValue({
+      data: {
+        code: 200,
+        message: 'ok',
+        data: {
+          task_id: 7,
+          product_sku: 'p1',
+          target_platforms: ['amazon'],
+          status: 'pending',
+          reused: false
+        }
+      }
+    } as never)
+    const { container } = await mountWorkbench()
+
+    findButton(container, '一键刊登')!.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    await nextTick()
+
+    // 目标平台不取默认值：未选择时不允许提交
+    expect(findButton(document.body, '创建刊登任务')!.disabled).toBe(true)
+
+    const amazon = Array.from(document.body.querySelectorAll<HTMLElement>('.el-checkbox')).find(
+      el => el.textContent?.includes('Amazon')
+    )!
+    const input = amazon.querySelector<HTMLInputElement>('input')!
+    input.checked = true
+    input.dispatchEvent(new Event('change'))
+    await nextTick()
+
+    const submit = findButton(document.body, '创建刊登任务')!
+    expect(submit.disabled).toBe(false)
+    submit.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    await flushMicrotasks(10)
+    await nextTick()
+
+    expect(createListingTaskMock).toHaveBeenCalledWith({
+      product_id: 'p1',
+      target_platforms: ['amazon']
+    })
+    expect(routerPushMock).toHaveBeenCalledWith('/listing/tasks/7')
   })
 })

@@ -82,6 +82,7 @@ class ListingTaskResponse(BaseModel):
     product_sku: str
     target_platforms: list[str]
     status: str
+    reused: bool = Field(default=False, description="是否复用了已有未终态任务")
 
 
 class PushListingRequest(BaseModel):

@@ -6,9 +6,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from fastapi.testclient import TestClient
 from main import app
+from sqlalchemy.exc import IntegrityError
 
 from src.db.listing_models import ComplianceReportPO, ListingProductPO, ListingTaskPO
 from src.models.listing import ListingProduct, Platform
+from src.models.product import Product, ProductCategory
 
 
 @pytest.fixture(autouse=True)
@@ -411,3 +413,136 @@ class TestComplianceAPI:
             assert response.status_code == 200
             data = response.json()
             assert data["code"] == 404
+
+
+def _make_visual_product() -> Product:
+    """构造 Redis 中的视觉生成商品。"""
+    return Product(
+        product_id="prod_1",
+        name="测试商品",
+        category=ProductCategory.DIGITAL,
+        description="用于测试一键刊登幂等性的商品描述",
+    )
+
+
+def _nested_cm() -> MagicMock:
+    """模拟 session.begin_nested() 的异步上下文管理器。"""
+    cm = MagicMock()
+    cm.__aenter__ = AsyncMock(return_value=None)
+    cm.__aexit__ = AsyncMock(return_value=None)
+    return cm
+
+
+class TestFromVisualIdempotency:
+    """一键刊登的任务级幂等。"""
+
+    def _post(
+        self,
+        client: TestClient,
+        *,
+        product_repo: AsyncMock,
+        task_repo: AsyncMock,
+        cm: AsyncMock,
+    ) -> tuple[object, MagicMock]:
+        """调用一键刊登端点并返回响应与 create_task 桩。"""
+        redis = MagicMock()
+        redis.get_product = AsyncMock(return_value=_make_visual_product())
+
+        def repo_factory(model: object, _session: object) -> AsyncMock:
+            if model is ListingProductPO:
+                return product_repo
+            if model is ListingTaskPO:
+                return task_repo
+            return AsyncMock()
+
+        with (
+            patch("src.api.router.listing.get_db_session", return_value=cm),
+            patch("src.api.router.listing.BaseRepository", side_effect=repo_factory),
+            patch("src.api.router.listing.get_redis", new=AsyncMock(return_value=redis)),
+            patch(
+                "src.api.router.listing._run_listing_workflow",
+                new=MagicMock(return_value=None),
+            ),
+            patch("src.api.router.listing.asyncio.create_task") as create_task,
+        ):
+            resp = client.post(
+                "/api/v1/listing/tasks/from-visual",
+                json={"product_id": "prod_1", "target_platforms": ["amazon"]},
+            )
+        return resp, create_task
+
+    def _setup(self) -> tuple[AsyncMock, AsyncMock, AsyncMock]:
+        """构造商品仓储、任务仓储与带 savepoint 的会话 mock。"""
+        product_po = _make_product_po(id=1, tenant_id="dev", sku="prod_1")
+        product_repo = AsyncMock()
+        product_repo.list = AsyncMock(return_value=[product_po])
+        task_repo = AsyncMock()
+        cm, session = _mock_get_db()
+        session.begin_nested = MagicMock(return_value=_nested_cm())
+        return product_repo, task_repo, cm
+
+    def test_active_task_is_reused(self, client: TestClient) -> None:
+        """同一商品已有未终态任务时复用，不新建、不重复启动工作流。"""
+        active = _make_task_po(id=42, product_sku="prod_1", status="reviewing")
+        product_repo, task_repo, cm = self._setup()
+        task_repo.list = AsyncMock(return_value=[active])
+        task_repo.create = AsyncMock()
+
+        resp, create_task = self._post(
+            client, product_repo=product_repo, task_repo=task_repo, cm=cm
+        )
+
+        assert resp.status_code == 201
+        data = resp.json()["data"]
+        assert data["task_id"] == 42
+        assert data["status"] == "reviewing"
+        assert data["reused"] is True
+        task_repo.create.assert_not_called()
+        create_task.assert_not_called()
+
+    def test_terminal_tasks_allow_new_task(self, client: TestClient) -> None:
+        """全部任务已终态时允许新建。"""
+        published = _make_task_po(id=1, product_sku="prod_1", status="published")
+        created = _make_task_po(id=43, product_sku="prod_1", status="pending")
+        product_repo, task_repo, cm = self._setup()
+        task_repo.list = AsyncMock(return_value=[published])
+        task_repo.create = AsyncMock(return_value=created)
+
+        resp, create_task = self._post(
+            client, product_repo=product_repo, task_repo=task_repo, cm=cm
+        )
+
+        assert resp.json()["data"]["reused"] is False
+        assert resp.json()["data"]["task_id"] == 43
+        task_repo.create.assert_awaited_once()
+        assert task_repo.create.call_args.kwargs["status"] == "pending"
+        create_task.assert_called_once()
+
+    def test_lookup_is_tenant_scoped(self, client: TestClient) -> None:
+        """商品与任务查询都带当前租户。"""
+        active = _make_task_po(id=42, product_sku="prod_1", status="pending")
+        product_repo, task_repo, cm = self._setup()
+        task_repo.list = AsyncMock(return_value=[active])
+        task_repo.create = AsyncMock()
+
+        self._post(client, product_repo=product_repo, task_repo=task_repo, cm=cm)
+
+        assert product_repo.list.call_args.kwargs["tenant_id"] == "dev"
+        assert task_repo.list.call_args.kwargs["tenant_id"] == "dev"
+
+    def test_concurrent_insert_conflict_reuses_winner(self, client: TestClient) -> None:
+        """并发插入违反唯一约束时，回查并复用已提交的任务。"""
+        winner = _make_task_po(id=44, product_sku="prod_1", status="pending")
+        product_repo, task_repo, cm = self._setup()
+        task_repo.list = AsyncMock(side_effect=[[], [winner]])
+        task_repo.create = AsyncMock(
+            side_effect=IntegrityError("INSERT", {}, Exception("duplicate"))
+        )
+
+        resp, create_task = self._post(
+            client, product_repo=product_repo, task_repo=task_repo, cm=cm
+        )
+
+        assert resp.json()["data"]["task_id"] == 44
+        assert resp.json()["data"]["reused"] is True
+        create_task.assert_not_called()
