@@ -30,6 +30,16 @@ from src.db.encrypted_json import EncryptedJSONB
 from src.db.postgres import Base
 
 
+def _utcnow() -> datetime:
+    """返回不带时区的 UTC 当前时间。
+
+    时间列均为 TIMESTAMP WITHOUT TIME ZONE，asyncpg 拒绝绑定带时区的
+    datetime（can't subtract offset-naive and offset-aware datetimes），
+    故统一去掉 tzinfo。
+    """
+    return datetime.now(UTC).replace(tzinfo=None)
+
+
 class ListingProductPO(Base):
     """刊登商品表。"""
 
@@ -49,11 +59,11 @@ class ListingProductPO(Base):
     dimensions: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     source_images: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, default=list)
     attributes: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(UTC))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime,
-        default=lambda: datetime.now(UTC),
-        onupdate=lambda: datetime.now(UTC),
+        default=_utcnow,
+        onupdate=_utcnow,
     )
 
     tasks: Mapped[list["ListingTaskPO"]] = relationship(
@@ -95,11 +105,11 @@ class ListingTaskPO(Base):
     status: Mapped[str] = mapped_column(String(20), default="pending", index=True)
     workflow_state: Mapped[str | None] = mapped_column(String(50))
     auto_execute: Mapped[bool] = mapped_column(Boolean, default=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(UTC))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime,
-        default=lambda: datetime.now(UTC),
-        onupdate=lambda: datetime.now(UTC),
+        default=_utcnow,
+        onupdate=_utcnow,
     )
 
     product: Mapped["ListingProductPO"] = relationship(
@@ -152,7 +162,7 @@ class AssetPackagePO(Base):
     variant_images: Mapped[list[str]] = mapped_column(JSONB, default=list)
     video_url: Mapped[str | None] = mapped_column(String(1000))
     a_plus_images: Mapped[list[str]] = mapped_column(JSONB, default=list)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(UTC))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
 
     task: Mapped["ListingTaskPO"] = relationship("ListingTaskPO", back_populates="asset_packages")
 
@@ -178,7 +188,7 @@ class CopywritingPackagePO(Base):
     bullet_points: Mapped[list[str]] = mapped_column(JSONB, default=list)
     description: Mapped[str] = mapped_column(Text, default="")
     search_terms: Mapped[list[str]] = mapped_column(JSONB, default=list)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(UTC))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
 
     task: Mapped["ListingTaskPO"] = relationship(
         "ListingTaskPO", back_populates="copywriting_packages"
@@ -202,7 +212,7 @@ class ComplianceReportPO(Base):
     )
     platform: Mapped[str] = mapped_column(String(20), nullable=False)
     report_data: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(UTC))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
 
     task: Mapped["ListingTaskPO"] = relationship(
         "ListingTaskPO", back_populates="compliance_reports"
@@ -227,7 +237,7 @@ class TaskResultPO(Base):
     platform: Mapped[str] = mapped_column(String(20), nullable=False)
     success: Mapped[bool] = mapped_column(Boolean, default=False)
     result_data: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(UTC))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
 
     task: Mapped["ListingTaskPO"] = relationship("ListingTaskPO", back_populates="push_results")
 
@@ -248,10 +258,8 @@ class AdapterConfigPO(Base):
     shop_id: Mapped[str] = mapped_column(String(100), nullable=False, index=True)
     credentials: Mapped[dict[str, Any]] = mapped_column(EncryptedJSONB, default=dict)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
-    updated_at: Mapped[datetime] = mapped_column(
-        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow
-    )
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, onupdate=_utcnow)
 
     __table_args__ = (
         Index(
@@ -345,11 +353,11 @@ class GeneratedAssetPO(Base):
     extra_data: Mapped[dict[str, Any]] = mapped_column(
         "metadata", JSONB, default=dict, comment="额外数据"
     )
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(UTC))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime,
-        default=lambda: datetime.now(UTC),
-        onupdate=lambda: datetime.now(UTC),
+        default=_utcnow,
+        onupdate=_utcnow,
     )
 
     __table_args__ = (
