@@ -1,4 +1,4 @@
-// @vitest-environment happy-dom
+// @vitest-environment jsdom
 import { describe, it, expect, afterEach, vi } from 'vitest'
 import { createApp, h } from 'vue'
 import ElementPlus from 'element-plus'

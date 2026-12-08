@@ -1,4 +1,4 @@
-// @vitest-environment happy-dom
+// @vitest-environment jsdom
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { createApp } from 'vue'
 import type { App } from 'vue'
@@ -86,7 +86,12 @@ async function mountAt(path: string): Promise<Router> {
 describe('主链路端到端验收', () => {
   beforeEach(() => {
     MockWebSocket.instances = []
-    // happy-dom 自带 window/localStorage，切勿覆盖（popperjs 依赖 window 上的 DOM 类）
+    // jsdom 下 localStorage 可能被 Node 实验实现遮蔽，显式提供最小实现
+    vi.stubGlobal('localStorage', {
+      getItem: vi.fn(() => null),
+      setItem: vi.fn(),
+      removeItem: vi.fn()
+    })
     vi.stubGlobal('WebSocket', MockWebSocket)
     if (typeof globalThis.ResizeObserver === 'undefined') {
       vi.stubGlobal(
