@@ -221,9 +221,11 @@ class TestListingTaskAPI:
         mock_product_repo.get_by_field = AsyncMock(return_value=mock_product_po)
         mock_task_repo = AsyncMock()
         mock_task_repo.create = AsyncMock(return_value=mock_task_po)
-        mock_task_repo.list = AsyncMock(return_value=[mock_task_po])
+        # 第一次为未终态任务查询（无），第二次为列表端点查询
+        mock_task_repo.list = AsyncMock(side_effect=[[], [mock_task_po]])
 
-        cm, _ = _mock_get_db()
+        cm, mock_session = _mock_get_db()
+        mock_session.begin_nested = MagicMock(return_value=_nested_cm())
 
         def repo_factory(model, session):
             if model is ListingProductPO:
@@ -260,6 +262,82 @@ class TestListingTaskAPI:
             assert list_resp.status_code == 200
             tasks = list_resp.json()["data"]
             assert any(t["product_sku"] == "FLOW-TEST-001" for t in tasks)
+
+    def test_existing_active_task_is_reused(self, client: TestClient) -> None:
+        """同一商品已有未终态任务时，手工创建端点复用而不撞唯一索引。"""
+        product_po = _make_product_po(sku="DUP-001", title="Dup Product")
+        active = _make_task_po(id=7, product_sku="DUP-001", status="reviewing")
+        product_repo = AsyncMock()
+        product_repo.get_by_field = AsyncMock(return_value=product_po)
+        task_repo = AsyncMock()
+        task_repo.list = AsyncMock(return_value=[active])
+        task_repo.create = AsyncMock()
+
+        cm, mock_session = _mock_get_db()
+        mock_session.begin_nested = MagicMock(return_value=_nested_cm())
+
+        def repo_factory(model, session):
+            if model is ListingProductPO:
+                return product_repo
+            if model is ListingTaskPO:
+                return task_repo
+            return AsyncMock()
+
+        with (
+            patch("src.api.router.listing.get_db_session", return_value=cm),
+            patch("src.api.router.listing.BaseRepository", side_effect=repo_factory),
+            patch("src.api.router.listing.asyncio.create_task") as create_task,
+        ):
+            resp = client.post(
+                "/api/v1/listing/tasks",
+                json={"product_sku": "DUP-001", "target_platforms": ["amazon"]},
+            )
+
+        assert resp.status_code == 201
+        data = resp.json()["data"]
+        assert data["task_id"] == 7
+        assert data["status"] == "reviewing"
+        assert data["reused"] is True
+        task_repo.create.assert_not_called()
+        create_task.assert_not_called()
+
+    def test_concurrent_insert_conflict_reuses_winner(self, client: TestClient) -> None:
+        """并发插入违反唯一索引时回查并复用已提交任务，不返回 500。"""
+        product_po = _make_product_po(sku="DUP-002", title="Dup Product 2")
+        winner = _make_task_po(id=8, product_sku="DUP-002", status="pending")
+        product_repo = AsyncMock()
+        product_repo.get_by_field = AsyncMock(return_value=product_po)
+        task_repo = AsyncMock()
+        task_repo.list = AsyncMock(side_effect=[[], [winner]])
+        task_repo.create = AsyncMock(
+            side_effect=IntegrityError("INSERT", {}, Exception("duplicate"))
+        )
+
+        cm, mock_session = _mock_get_db()
+        mock_session.begin_nested = MagicMock(return_value=_nested_cm())
+
+        def repo_factory(model, session):
+            if model is ListingProductPO:
+                return product_repo
+            if model is ListingTaskPO:
+                return task_repo
+            return AsyncMock()
+
+        with (
+            patch("src.api.router.listing.get_db_session", return_value=cm),
+            patch("src.api.router.listing.BaseRepository", side_effect=repo_factory),
+            patch("src.api.router.listing.asyncio.create_task") as create_task,
+        ):
+            resp = client.post(
+                "/api/v1/listing/tasks",
+                json={"product_sku": "DUP-002", "target_platforms": ["amazon"]},
+            )
+
+        assert resp.status_code == 201
+        data = resp.json()["data"]
+        assert data["task_id"] == 8
+        assert data["reused"] is True
+        create_task.assert_not_called()
 
 
 class TestComplianceAPI:

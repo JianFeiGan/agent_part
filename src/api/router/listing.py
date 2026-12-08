@@ -236,32 +236,35 @@ async def create_task(
             return ApiResponse(code=404, message=f"商品 {request.product_sku} 不存在", data=None)
 
         task_repo = BaseRepository(ListingTaskPO, session)
-        task_po = await task_repo.create(
+        task_po, reused = await _create_or_reuse_active_task(
+            task_repo,
+            session,
             tenant_id=auth.tenant_id,
             product_sku=request.product_sku,
             target_platforms=[p.value for p in request.target_platforms],
-            status="pending",
         )
 
-    # 异步启动刊登工作流
-    product = _po_to_product(product_po)
-    asyncio.create_task(
-        _run_listing_workflow(
-            task_id=task_po.id,
-            tenant_id=auth.tenant_id,
-            product=product,
-            target_platforms=request.target_platforms,
+    # 仅新建任务时启动工作流；复用任务已有执行中的工作流
+    if not reused:
+        product = _po_to_product(product_po)
+        asyncio.create_task(
+            _run_listing_workflow(
+                task_id=task_po.id,
+                tenant_id=auth.tenant_id,
+                product=product,
+                target_platforms=request.target_platforms,
+            )
         )
-    )
 
     return ApiResponse(
         code=200,
-        message="任务已创建，正在执行素材优化和文案生成",
+        message=("已复用进行中的刊登任务" if reused else "任务已创建，正在执行素材优化和文案生成"),
         data=ListingTaskResponse(
             task_id=task_po.id,
             product_sku=request.product_sku,
-            target_platforms=[p.value for p in request.target_platforms],
-            status="pending",
+            target_platforms=list(task_po.target_platforms),
+            status=task_po.status,
+            reused=reused,
         ),
     )
 
@@ -320,6 +323,40 @@ async def _get_or_create_listing_product(
         return existing[0]
 
 
+async def _create_or_reuse_active_task(
+    repo: BaseRepository[ListingTaskPO],
+    session: AsyncSession,
+    *,
+    tenant_id: str,
+    product_sku: str,
+    target_platforms: list[str],
+) -> tuple[ListingTaskPO, bool]:
+    """创建刊登任务；已有未终态任务时复用，不重复创建工作流。
+
+    并发创建依赖唯一索引兜底，冲突后回查已提交的任务。
+
+    Returns:
+        (任务, 是否复用了既有任务)。
+    """
+    existing = await _find_active_task(repo, tenant_id=tenant_id, product_sku=product_sku)
+    if existing is not None:
+        return existing, True
+    try:
+        async with session.begin_nested():
+            task = await repo.create(
+                tenant_id=tenant_id,
+                product_sku=product_sku,
+                target_platforms=target_platforms,
+                status="pending",
+            )
+        return task, False
+    except IntegrityError:
+        existing = await _find_active_task(repo, tenant_id=tenant_id, product_sku=product_sku)
+        if existing is None:
+            raise
+        return existing, True
+
+
 @router.post(
     "/tasks/from-visual",
     response_model=ApiResponse[ListingTaskResponse],
@@ -359,27 +396,13 @@ async def create_task_from_visual(
         listing_product.id = product_po.id
 
         task_repo = BaseRepository(ListingTaskPO, session)
-        task_po = await _find_active_task(
-            task_repo, tenant_id=auth.tenant_id, product_sku=listing_product.sku
+        task_po, reused = await _create_or_reuse_active_task(
+            task_repo,
+            session,
+            tenant_id=auth.tenant_id,
+            product_sku=listing_product.sku,
+            target_platforms=[p.value for p in request.target_platforms],
         )
-        reused = task_po is not None
-        if task_po is None:
-            try:
-                async with session.begin_nested():
-                    task_po = await task_repo.create(
-                        tenant_id=auth.tenant_id,
-                        product_sku=listing_product.sku,
-                        target_platforms=[p.value for p in request.target_platforms],
-                        status="pending",
-                    )
-            except IntegrityError:
-                # 并发调用中另一个请求已建成任务，回查复用胜出者。
-                task_po = await _find_active_task(
-                    task_repo, tenant_id=auth.tenant_id, product_sku=listing_product.sku
-                )
-                if task_po is None:
-                    raise
-                reused = True
 
     if not reused:
         asyncio.create_task(
