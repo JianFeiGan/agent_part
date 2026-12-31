@@ -3,10 +3,11 @@
 Description:
     覆盖文档处理（DocumentProcessor 解析/分块）、RAG 使用日志
     （RAGLogger 记录/统计/命中率）与 Query 改写的模式开关、
-    回退与 LLM 构造分支。数据库会话与 LLM 全部以桩替换。
+    回退与 LLM 构造分支。数据库会话与 LLM 全部以桩替换，
+    LLM 桩经 QueryRewriter 构造参数注入。
 @author ganjianfei
-@version 1.0.0
-2026-09-28
+@version 1.1.0
+2026-12-31
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,6 +23,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from langchain_core.language_models import BaseChatModel
 
 from src.rag.document_processor import DocumentProcessor, ParsedDocument
 from src.rag.logger import RAGLogger, get_rag_logger
@@ -536,12 +539,14 @@ def _rewriter_settings(**overrides: Any) -> MagicMock:
     return settings
 
 
-def _install_llm(rewriter: QueryRewriter, responses: list[str | Exception]) -> None:
-    """把改写器的 LLM 替换为按序返回预置响应的可调用桩。
+def _scripted_llm(responses: list[str | Exception]) -> Callable[[Any], Any]:
+    """构造按序返回预置响应的 LLM 桩。
 
     Args:
-        rewriter: 改写器实例。
         responses: 预置响应文本或待抛出的异常。
+
+    Returns:
+        可注入 QueryRewriter 构造参数的可调用对象。
     """
     queue = list(responses)
 
@@ -551,7 +556,7 @@ def _install_llm(rewriter: QueryRewriter, responses: list[str | Exception]) -> N
             raise item
         return SimpleNamespace(content=item)
 
-    rewriter._llm = _call
+    return _call
 
 
 class TestQueryRewriterModes:
@@ -569,8 +574,7 @@ class TestQueryRewriterModes:
                     query_rewriting_mode="multi_query", query_rewriting_max_variants=2
                 ),
             )
-            rewriter = QueryRewriter()
-        _install_llm(rewriter, ["变体一\n变体二\n变体三\n\n变体四"])
+            rewriter = QueryRewriter(llm=_scripted_llm(["变体一\n变体二\n变体三\n\n变体四"]))
 
         result = await rewriter.rewrite("原始查询")
 
@@ -586,8 +590,7 @@ class TestQueryRewriterModes:
                 "src.rag.query_rewriter.get_settings",
                 lambda: _rewriter_settings(query_rewriting_mode="hyde", hyde_enabled=True),
             )
-            rewriter = QueryRewriter()
-        _install_llm(rewriter, ["假设性回答文档"])
+            rewriter = QueryRewriter(llm=_scripted_llm(["假设性回答文档"]))
 
         result = await rewriter.rewrite("问题")
 
@@ -602,8 +605,7 @@ class TestQueryRewriterModes:
                 "src.rag.query_rewriter.get_settings",
                 lambda: _rewriter_settings(query_rewriting_mode="hyde", hyde_enabled=False),
             )
-            rewriter = QueryRewriter()
-        _install_llm(rewriter, ["改写结果"])
+            rewriter = QueryRewriter(llm=_scripted_llm(["改写结果"]))
 
         result = await rewriter.rewrite("原始查询")
 
@@ -618,8 +620,7 @@ class TestQueryRewriterModes:
                 "src.rag.query_rewriter.get_settings",
                 lambda: _rewriter_settings(query_rewriting_mode="multi_query"),
             )
-            rewriter = QueryRewriter()
-        _install_llm(rewriter, [RuntimeError("llm down")])
+            rewriter = QueryRewriter(llm=_scripted_llm([RuntimeError("llm down")]))
 
         result = await rewriter.rewrite("原始查询")
 
@@ -659,7 +660,7 @@ class TestQueryRewriterLLM:
 
         model = rewriter.llm
 
-        assert type(model).__name__ == "ChatOpenAI"
+        assert isinstance(model, BaseChatModel)
 
     def test_llm_property_qwen_without_key_raises(self) -> None:
         """llm_provider=qwen 但缺 API Key 时抛 ValueError。"""

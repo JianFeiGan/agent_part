@@ -14,7 +14,6 @@ from src.api.router.adapter_config import router as adapter_config_router
 from src.api.router.assets import router as assets_router
 from src.api.router.conversation import router as conversation_router
 from src.api.router.dashboard import router as dashboard_router
-from src.api.router.evaluation import router as evaluation_router
 from src.api.router.graph_rag import router as graph_rag_router
 from src.api.router.health import router as health_router
 from src.api.router.knowledge import router as knowledge_router
@@ -33,7 +32,6 @@ api_router.include_router(health_router, tags=["健康检查"])
 api_router.include_router(products_router, prefix="/products", tags=["商品管理"])
 api_router.include_router(tasks_router, prefix="/tasks", tags=["任务管理"])
 api_router.include_router(knowledge_router, prefix="/knowledge", tags=["知识库管理"])
-api_router.include_router(evaluation_router, prefix="/evaluation", tags=["RAG评估"])
 api_router.include_router(listing_router, prefix="/listing", tags=["刊登工具"])
 api_router.include_router(listing_push_router, prefix="/listing", tags=["刊登推送"])
 api_router.include_router(adapter_config_router, prefix="/listing", tags=["适配器配置"])
@@ -52,7 +50,6 @@ __all__ = [
     "products_router",
     "tasks_router",
     "knowledge_router",
-    "evaluation_router",
     "listing_router",
     "dashboard_router",
     "assets_router",

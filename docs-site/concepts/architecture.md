@@ -14,7 +14,7 @@ Agent Part 采用分层架构，由前端管理后台、API 层、LangGraph 工�
 │                     FastAPI API 层 (40+ 端点)                     │
 │  认证: API Token (SHA256 + Scope)    租户隔离: tenant_id         │
 │  路由: products / tasks / knowledge / listing / assets / ai      │
-│        / dashboard / evaluation / graph-rag / memory-proposals   │
+│        / dashboard / graph-rag / memory-proposals                │
 │        / model-providers / health                                │
 └──────────────────────────┬───────────────────────────────────────┘
                            │

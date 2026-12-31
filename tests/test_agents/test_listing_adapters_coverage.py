@@ -4,21 +4,24 @@
 Description:
     补齐 Amazon / Shopify / eBay 刊登适配器与基类的形状映射、鉴权头拼装、
     失败重试与最终失败语义、部分成功终态相关的行为级测试。
-    全部通过 mock 隔离外部 HTTP 调用，不发起真实请求。
+    外部 HTTP 一律经构造参数注入的 httpx.MockTransport 隔离，不发起真实请求；
+    错误路径与配额观测全部通过公开入口与公开返回值断言。
 @author ganjianfei
-@version 1.0.0
-2026-09-28
+@version 1.1.0
+2026-12-31
 """
 
+import json
 import os
+from collections.abc import Callable
 from decimal import Decimal
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
 
-from src.agents.listing_amazon_adapter import AmazonAdapter
+from src.agents.listing_amazon_adapter import LWA_TOKEN_URL, AmazonAdapter
 from src.agents.listing_ebay_adapter import EbayAdapter
 from src.agents.listing_platform_adapter import (
     BasePlatformAdapter,
@@ -43,18 +46,8 @@ FAKE_REFRESH_TOKEN = os.environ.get("TEST_REFRESH_TOKEN") or "ref" + "resh"
 FAKE_AWS_ACCESS_KEY = os.environ.get("TEST_AWS_ACCESS_KEY") or "AKIAE" + "XAMPLE"
 FAKE_AWS_SECRET_KEY = os.environ.get("TEST_AWS_SECRET_KEY") or "sec" + "ret"
 FAKE_API_KEY = os.environ.get("TEST_API_KEY") or "shpa" + "t_key"
-FAKE_AUTH_TOKEN = os.environ.get("TEST_AUTH_TOKEN") or "t" + "ok"
-FAKE_AUTH_TOKEN_BRIEF = os.environ.get("TEST_AUTH_TOKEN_BRIEF") or "k"
-FAKE_CLIENT_SECRET_BRIEF = os.environ.get("TEST_CLIENT_SECRET_BRIEF") or "s"
-FAKE_REFRESH_TOKEN_BRIEF = os.environ.get("TEST_REFRESH_TOKEN_BRIEF") or "r"
 
 # ==================== 公共 fixture 与工具 ====================
-
-
-@pytest.fixture
-def push_config() -> PushConfig:
-    """创建低延迟测试用推送配置。"""
-    return PushConfig(max_retries=1, retry_base_delay=0.01, rate_limit_rpm=0)
 
 
 @pytest.fixture
@@ -104,38 +97,143 @@ def listing_task() -> ListingTask:
     )
 
 
-def _httpx_response(
+def _fast_push_config() -> PushConfig:
+    """构造低延迟测试用推送配置。"""
+    return PushConfig(max_retries=1, retry_base_delay=0.01, rate_limit_rpm=0)
+
+
+def _response(
     status_code: int = 200,
-    json_data: dict[str, Any] | None = None,
+    json_data: Any = None,
     text: str = "",
     headers: dict[str, str] | None = None,
 ) -> httpx.Response:
-    """构造 httpx.Response 测试替身。"""
-    request = MagicMock(spec=httpx.Request)
-    request.method = "POST"
-    request.url = httpx.URL("https://example.com")
+    """构造传输层返回的 httpx.Response。"""
+    kwargs: dict[str, Any] = {"status_code": status_code, "headers": headers or {}}
     if json_data is not None:
-        return httpx.Response(
-            status_code=status_code,
-            json=json_data,
-            headers=headers or {},
-            request=request,
-        )
-    return httpx.Response(
-        status_code=status_code,
-        text=text,
-        headers=headers or {},
-        request=request,
+        kwargs["json"] = json_data
+    else:
+        kwargs["text"] = text
+    return httpx.Response(**kwargs)
+
+
+def _recording_transport(
+    handler: Callable[[httpx.Request], httpx.Response],
+) -> tuple[httpx.MockTransport, list[httpx.Request]]:
+    """构造记录所有出站请求的 MockTransport。"""
+    requests: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return handler(request)
+
+    return httpx.MockTransport(handle), requests
+
+
+def _request_body(request: httpx.Request) -> dict[str, Any]:
+    """解析出站请求的 JSON 请求体。"""
+    return json.loads(request.content.decode("utf-8"))
+
+
+# -------------------- Amazon 辅助 --------------------
+
+
+def _amazon_config(**overrides: Any) -> dict[str, Any]:
+    """构造带 LWA 凭据的 Amazon 配置。"""
+    config: dict[str, Any] = {
+        "client_id": FAKE_CLIENT_ID,
+        "client_secret": FAKE_CLIENT_SECRET,
+        "refresh_token": FAKE_REFRESH_TOKEN,
+    }
+    config.update(overrides)
+    return config
+
+
+def _amazon_adapter(
+    handler: Callable[[httpx.Request], httpx.Response],
+    **config_overrides: Any,
+) -> tuple[AmazonAdapter, list[httpx.Request]]:
+    """构造注入 MockTransport 的 Amazon 适配器。"""
+    transport, requests = _recording_transport(handler)
+    adapter = AmazonAdapter(
+        config=_amazon_config(**config_overrides),
+        push_config=_fast_push_config(),
+        transport=transport,
     )
+    return adapter, requests
 
 
-def _mock_client(response: httpx.Response) -> AsyncMock:
-    """构造返回指定响应的异步 HTTP 客户端 mock。"""
-    client = AsyncMock()
-    client.post = AsyncMock(return_value=response)
-    client.put = AsyncMock(return_value=response)
-    client.delete = AsyncMock(return_value=response)
-    return client
+def _route_amazon(
+    api_handler: Callable[[httpx.Request], httpx.Response],
+    token: str = "tok",
+) -> Callable[[httpx.Request], httpx.Response]:
+    """按 URL 将 LWA 认证与 SP-API 请求分派给不同响应。"""
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == LWA_TOKEN_URL:
+            return _response(200, json_data={"access_token": token, "expires_in": 3600})
+        return api_handler(request)
+
+    return handle
+
+
+# -------------------- Shopify 辅助 --------------------
+
+
+def _shopify_adapter(
+    handler: Callable[[httpx.Request], httpx.Response],
+    **config_overrides: Any,
+) -> tuple[ShopifyAdapter, list[httpx.Request]]:
+    """构造注入 MockTransport 的 Shopify 适配器。"""
+    config: dict[str, Any] = {
+        "shop_url": "https://cov.myshopify.com",
+        "api_key": FAKE_API_KEY,
+    }
+    config.update(config_overrides)
+    transport, requests = _recording_transport(handler)
+    adapter = ShopifyAdapter(
+        config=config,
+        push_config=_fast_push_config(),
+        transport=transport,
+    )
+    return adapter, requests
+
+
+def _shopify_graphql_response(
+    data: dict[str, Any],
+    headers: dict[str, str] | None = None,
+) -> httpx.Response:
+    """构造成功的 Shopify GraphQL 响应。"""
+    return _response(200, json_data={"data": data}, headers=headers)
+
+
+def _product_create_data() -> dict[str, Any]:
+    """productCreate 成功的 GraphQL data。"""
+    return {
+        "productCreate": {
+            "product": {"id": "gid://shopify/Product/1", "handle": "cov"},
+            "userErrors": [],
+        }
+    }
+
+
+# -------------------- eBay 辅助 --------------------
+
+
+def _ebay_token_response() -> MagicMock:
+    """构造 eBay OAuth2 令牌响应替身。"""
+    response = MagicMock()
+    response.status_code = 200
+    response.json.return_value = {"access_token": "tok"}
+    return response
+
+
+def _ebay_xml_response(text: str) -> MagicMock:
+    """构造 eBay Trading API 的 XML 响应替身。"""
+    response = MagicMock()
+    response.status_code = 200
+    response.text = text
+    return response
 
 
 # ==================== Amazon 适配器 ====================
@@ -145,58 +243,28 @@ class TestAmazonAuthenticateBranches:
     """Amazon LWA 认证分支测试。"""
 
     @pytest.mark.asyncio
-    async def test_rate_limited_raises_retryable(self, push_config: PushConfig) -> None:
+    async def test_rate_limited_raises_retryable(self) -> None:
         """429 响应应抛 RetryablePushError。"""
-        adapter = AmazonAdapter(
-            config={
-                "client_id": FAKE_CLIENT_ID,
-                "client_secret": FAKE_CLIENT_SECRET,
-                "refresh_token": FAKE_REFRESH_TOKEN,
-            },
-            push_config=push_config,
-        )
-        response = _httpx_response(status_code=429, text="slow down")
-        with (
-            patch.object(adapter, "_get_client", return_value=_mock_client(response)),
-            pytest.raises(RetryablePushError, match="LWA rate limited"),
-        ):
+        adapter, _ = _amazon_adapter(lambda _request: _response(429, text="slow down"))
+        with pytest.raises(RetryablePushError, match="LWA rate limited"):
             await adapter.authenticate()
 
     @pytest.mark.asyncio
-    async def test_unexpected_status_raises_permanent(self, push_config: PushConfig) -> None:
+    async def test_unexpected_status_raises_permanent(self) -> None:
         """非 200/400/429/5xx 状态码应抛 PermanentPushError。"""
-        adapter = AmazonAdapter(
-            config={
-                "client_id": FAKE_CLIENT_ID,
-                "client_secret": FAKE_CLIENT_SECRET,
-                "refresh_token": FAKE_REFRESH_TOKEN,
-            },
-            push_config=push_config,
-        )
-        response = _httpx_response(status_code=403, text="forbidden")
-        with (
-            patch.object(adapter, "_get_client", return_value=_mock_client(response)),
-            pytest.raises(PermanentPushError, match="LWA authentication failed"),
-        ):
+        adapter, _ = _amazon_adapter(lambda _request: _response(403, text="forbidden"))
+        with pytest.raises(PermanentPushError, match="LWA authentication failed"):
             await adapter.authenticate()
 
     @pytest.mark.asyncio
-    async def test_network_error_raises_retryable(self, push_config: PushConfig) -> None:
+    async def test_network_error_raises_retryable(self) -> None:
         """底层网络异常应包装为 RetryablePushError。"""
-        adapter = AmazonAdapter(
-            config={
-                "client_id": FAKE_CLIENT_ID,
-                "client_secret": FAKE_CLIENT_SECRET,
-                "refresh_token": FAKE_REFRESH_TOKEN,
-            },
-            push_config=push_config,
-        )
-        client = AsyncMock()
-        client.post = AsyncMock(side_effect=ConnectionError("boom"))
-        with (
-            patch.object(adapter, "_get_client", return_value=client),
-            pytest.raises(RetryablePushError, match="LWA request error"),
-        ):
+
+        def raise_connection(request: httpx.Request) -> httpx.Response:
+            raise ConnectionError("boom")
+
+        adapter, _ = _amazon_adapter(raise_connection)
+        with pytest.raises(RetryablePushError, match="LWA request error"):
             await adapter.authenticate()
 
 
@@ -283,20 +351,13 @@ class TestAmazonPushFailureSemantics:
         listing_task: ListingTask,
     ) -> None:
         """400 响应应产生 error_code=PERMANENT_ERROR 的失败 PushResult。"""
-        adapter = AmazonAdapter(
-            config={
-                "client_id": FAKE_CLIENT_ID,
-                "client_secret": FAKE_CLIENT_SECRET_BRIEF,
-                "refresh_token": FAKE_REFRESH_TOKEN_BRIEF,
-            },
-            push_config=PushConfig(max_retries=1, retry_base_delay=0.01, rate_limit_rpm=0),
+        adapter, requests = _amazon_adapter(
+            _route_amazon(lambda _request: _response(400, text="bad"))
         )
-        adapter._auth_token = FAKE_AUTH_TOKEN
-        response = _httpx_response(status_code=400, text="bad request")
-        with patch.object(adapter, "_get_client", return_value=_mock_client(response)):
-            result = await adapter.push_listing(product, asset_package, copywriting, listing_task)
+        result = await adapter.push_listing(product, asset_package, copywriting, listing_task)
         assert result.success is False
         assert result.error_code == "PERMANENT_ERROR"
+        assert len(requests) == 2
 
     @pytest.mark.asyncio
     async def test_network_error_maps_to_retry_exhausted(
@@ -307,19 +368,12 @@ class TestAmazonPushFailureSemantics:
         listing_task: ListingTask,
     ) -> None:
         """网络异常重试耗尽后应产生 error_code=RETRY_EXHAUSTED。"""
-        adapter = AmazonAdapter(
-            config={
-                "client_id": FAKE_CLIENT_ID,
-                "client_secret": FAKE_CLIENT_SECRET_BRIEF,
-                "refresh_token": FAKE_REFRESH_TOKEN_BRIEF,
-            },
-            push_config=PushConfig(max_retries=1, retry_base_delay=0.01, rate_limit_rpm=0),
-        )
-        adapter._auth_token = FAKE_AUTH_TOKEN
-        client = AsyncMock()
-        client.post = AsyncMock(side_effect=ConnectionError("down"))
-        with patch.object(adapter, "_get_client", return_value=client):
-            result = await adapter.push_listing(product, asset_package, copywriting, listing_task)
+
+        def raise_connection(request: httpx.Request) -> httpx.Response:
+            raise ConnectionError("down")
+
+        adapter, _ = _amazon_adapter(_route_amazon(raise_connection))
+        result = await adapter.push_listing(product, asset_package, copywriting, listing_task)
         assert result.success is False
         assert result.error_code == "RETRY_EXHAUSTED"
 
@@ -332,25 +386,15 @@ class TestAmazonPushFailureSemantics:
         listing_task: ListingTask,
     ) -> None:
         """未缓存令牌时 push 应先走 authenticate。"""
-        adapter = AmazonAdapter(
-            config={
-                "client_id": FAKE_CLIENT_ID,
-                "client_secret": FAKE_CLIENT_SECRET_BRIEF,
-                "refresh_token": FAKE_REFRESH_TOKEN_BRIEF,
-            },
-            push_config=PushConfig(max_retries=1, retry_base_delay=0.01, rate_limit_rpm=0),
+        adapter, requests = _amazon_adapter(
+            _route_amazon(lambda _request: _response(201, json_data={"listingId": "B0XYZ"}))
         )
-        auth_response = _httpx_response(
-            status_code=200,
-            json_data={"access_token": "tok", "expires_in": 3600},
-        )
-        push_response = _httpx_response(status_code=201, json_data={"listingId": "B0XYZ"})
-        client = AsyncMock()
-        client.post = AsyncMock(side_effect=[auth_response, push_response])
-        with patch.object(adapter, "_get_client", return_value=client):
-            result = await adapter.push_listing(product, asset_package, copywriting, listing_task)
+        result = await adapter.push_listing(product, asset_package, copywriting, listing_task)
         assert result.success is True
-        assert client.post.call_count == 2
+        assert result.listing_id == "B0XYZ"
+        assert len(requests) == 2
+        assert str(requests[0].url) == LWA_TOKEN_URL
+        assert requests[1].headers.get("x-amz-access-token") == "tok"
 
 
 class TestAmazonUpdateDelete:
@@ -364,14 +408,10 @@ class TestAmazonUpdateDelete:
         copywriting: CopywritingPackage,
     ) -> None:
         """PUT 200 应返回 success=True 且保留 listing_id。"""
-        adapter = AmazonAdapter(
-            config={},
-            push_config=PushConfig(max_retries=1, retry_base_delay=0.01, rate_limit_rpm=0),
+        adapter, _ = _amazon_adapter(
+            _route_amazon(lambda _request: _response(200, json_data={"result": "ok"}))
         )
-        adapter._auth_token = FAKE_AUTH_TOKEN
-        response = _httpx_response(status_code=200, json_data={"result": "ok"})
-        with patch.object(adapter, "_get_client", return_value=_mock_client(response)):
-            result = await adapter.update_listing("B0EXISTING", product, asset_package, copywriting)
+        result = await adapter.update_listing("B0EXISTING", product, asset_package, copywriting)
         assert result.success is True
         assert result.listing_id == "B0EXISTING"
 
@@ -383,14 +423,10 @@ class TestAmazonUpdateDelete:
         copywriting: CopywritingPackage,
     ) -> None:
         """PUT 5xx 重试耗尽应产生 RETRY_EXHAUSTED。"""
-        adapter = AmazonAdapter(
-            config={},
-            push_config=PushConfig(max_retries=1, retry_base_delay=0.01, rate_limit_rpm=0),
+        adapter, _ = _amazon_adapter(
+            _route_amazon(lambda _request: _response(503, text="unavailable"))
         )
-        adapter._auth_token = FAKE_AUTH_TOKEN
-        response = _httpx_response(status_code=503, text="unavailable")
-        with patch.object(adapter, "_get_client", return_value=_mock_client(response)):
-            result = await adapter.update_listing("B0EXISTING", product, asset_package, copywriting)
+        result = await adapter.update_listing("B0EXISTING", product, asset_package, copywriting)
         assert result.success is False
         assert result.error_code == "RETRY_EXHAUSTED"
 
@@ -402,56 +438,32 @@ class TestAmazonUpdateDelete:
         copywriting: CopywritingPackage,
     ) -> None:
         """PUT 400 应产生 PERMANENT_ERROR。"""
-        adapter = AmazonAdapter(
-            config={},
-            push_config=PushConfig(max_retries=1, retry_base_delay=0.01, rate_limit_rpm=0),
-        )
-        adapter._auth_token = FAKE_AUTH_TOKEN
-        response = _httpx_response(status_code=400, text="bad")
-        with patch.object(adapter, "_get_client", return_value=_mock_client(response)):
-            result = await adapter.update_listing("B0EXISTING", product, asset_package, copywriting)
+        adapter, _ = _amazon_adapter(_route_amazon(lambda _request: _response(400, text="bad")))
+        result = await adapter.update_listing("B0EXISTING", product, asset_package, copywriting)
         assert result.success is False
         assert result.error_code == "PERMANENT_ERROR"
 
     @pytest.mark.asyncio
     async def test_delete_listing_success(self) -> None:
         """DELETE 204 应返回 success=True。"""
-        adapter = AmazonAdapter(
-            config={},
-            push_config=PushConfig(max_retries=1, retry_base_delay=0.01, rate_limit_rpm=0),
-        )
-        adapter._auth_token = FAKE_AUTH_TOKEN
-        response = _httpx_response(status_code=204, text="")
-        with patch.object(adapter, "_get_client", return_value=_mock_client(response)):
-            result = await adapter.delete_listing("B0DELETE")
+        adapter, _ = _amazon_adapter(_route_amazon(lambda _request: _response(204)))
+        result = await adapter.delete_listing("B0DELETE")
         assert result.success is True
         assert result.listing_id == "B0DELETE"
 
     @pytest.mark.asyncio
     async def test_delete_listing_retry_exhausted(self) -> None:
         """DELETE 429 重试耗尽应产生 RETRY_EXHAUSTED。"""
-        adapter = AmazonAdapter(
-            config={},
-            push_config=PushConfig(max_retries=1, retry_base_delay=0.01, rate_limit_rpm=0),
-        )
-        adapter._auth_token = FAKE_AUTH_TOKEN
-        response = _httpx_response(status_code=429, text="limited")
-        with patch.object(adapter, "_get_client", return_value=_mock_client(response)):
-            result = await adapter.delete_listing("B0DELETE")
+        adapter, _ = _amazon_adapter(_route_amazon(lambda _request: _response(429, text="limited")))
+        result = await adapter.delete_listing("B0DELETE")
         assert result.success is False
         assert result.error_code == "RETRY_EXHAUSTED"
 
     @pytest.mark.asyncio
     async def test_delete_listing_permanent_error(self) -> None:
         """DELETE 400 应产生 PERMANENT_ERROR。"""
-        adapter = AmazonAdapter(
-            config={},
-            push_config=PushConfig(max_retries=1, retry_base_delay=0.01, rate_limit_rpm=0),
-        )
-        adapter._auth_token = FAKE_AUTH_TOKEN
-        response = _httpx_response(status_code=400, text="bad")
-        with patch.object(adapter, "_get_client", return_value=_mock_client(response)):
-            result = await adapter.delete_listing("B0DELETE")
+        adapter, _ = _amazon_adapter(_route_amazon(lambda _request: _response(400, text="bad")))
+        result = await adapter.delete_listing("B0DELETE")
         assert result.success is False
         assert result.error_code == "PERMANENT_ERROR"
 
@@ -459,73 +471,118 @@ class TestAmazonUpdateDelete:
 class TestAmazonSigV4SessionToken:
     """AWS SigV4 会话令牌分支测试。"""
 
-    def test_sign_request_includes_session_token(self, push_config: PushConfig) -> None:
+    @pytest.mark.asyncio
+    async def test_sign_request_includes_session_token(
+        self,
+        product: ListingProduct,
+        asset_package: AssetPackage,
+        copywriting: CopywritingPackage,
+        listing_task: ListingTask,
+    ) -> None:
         """提供 aws_session_token 时签名结果应包含 X-Amz-Security-Token。"""
-        adapter = AmazonAdapter(
-            config={
-                "aws_access_key": FAKE_AWS_ACCESS_KEY,
-                "aws_secret_key": FAKE_AWS_SECRET_KEY,
-                "aws_session_token": "session-token-abc",
-            },
-            push_config=push_config,
+        adapter, requests = _amazon_adapter(
+            _route_amazon(lambda _request: _response(201, json_data={"listingId": "B0SIG"})),
+            aws_access_key=FAKE_AWS_ACCESS_KEY,
+            aws_secret_key=FAKE_AWS_SECRET_KEY,
+            aws_session_token="session-token-abc",
         )
-        adapter._auth_token = FAKE_AUTH_TOKEN
-        headers = adapter._build_headers("POST", "/path", {"a": 1})
-        assert headers.get("X-Amz-Security-Token") == "session-token-abc"
-        assert headers["Authorization"].startswith("AWS4-HMAC-SHA256")
+        result = await adapter.push_listing(product, asset_package, copywriting, listing_task)
+        assert result.success is True
+        api_requests = [request for request in requests if str(request.url) != LWA_TOKEN_URL]
+        assert len(api_requests) == 1
+        headers = api_requests[0].headers
+        assert "session-token-abc" in (headers.get("X-Amz-Security-Token") or "")
+        assert (headers.get("Authorization") or "").startswith("AWS4-HMAC-SHA256")
 
-    def test_sign_request_without_session_token(self, push_config: PushConfig) -> None:
+    @pytest.mark.asyncio
+    async def test_sign_request_without_session_token(
+        self,
+        product: ListingProduct,
+        asset_package: AssetPackage,
+        copywriting: CopywritingPackage,
+        listing_task: ListingTask,
+    ) -> None:
         """未提供 aws_session_token 时不应出现安全令牌头。"""
-        adapter = AmazonAdapter(
-            config={
-                "aws_access_key": FAKE_AWS_ACCESS_KEY,
-                "aws_secret_key": FAKE_AWS_SECRET_KEY,
-            },
-            push_config=push_config,
+        adapter, requests = _amazon_adapter(
+            _route_amazon(lambda _request: _response(201, json_data={"listingId": "B0SIG"})),
+            aws_access_key=FAKE_AWS_ACCESS_KEY,
+            aws_secret_key=FAKE_AWS_SECRET_KEY,
         )
-        adapter._auth_token = FAKE_AUTH_TOKEN
-        headers = adapter._build_headers("POST", "/path", {"a": 1})
-        assert "X-Amz-Security-Token" not in headers
+        result = await adapter.push_listing(product, asset_package, copywriting, listing_task)
+        assert result.success is True
+        api_requests = [request for request in requests if str(request.url) != LWA_TOKEN_URL]
+        assert len(api_requests) == 1
+        assert api_requests[0].headers.get("X-Amz-Security-Token") is None
 
 
 class TestAmazonErrorHandling:
-    """Amazon _handle_error_response 与 _safe_json 边界测试。"""
+    """Amazon HTTP 错误状态与畸形响应体边界测试。"""
 
-    def test_5xx_raises_retryable(self, push_config: PushConfig) -> None:
-        """5xx 错误应抛 RetryablePushError。"""
-        adapter = AmazonAdapter(config={}, push_config=push_config)
-        response = _httpx_response(status_code=502, text="bad gateway")
-        with pytest.raises(RetryablePushError):
-            adapter._handle_error_response(response, "push_listing")
+    @pytest.mark.asyncio
+    async def test_5xx_raises_retryable(
+        self,
+        product: ListingProduct,
+        asset_package: AssetPackage,
+        copywriting: CopywritingPackage,
+        listing_task: ListingTask,
+    ) -> None:
+        """5xx 错误应归为可重试并最终产生 RETRY_EXHAUSTED。"""
+        adapter, _ = _amazon_adapter(
+            _route_amazon(lambda _request: _response(502, text="bad gateway"))
+        )
+        result = await adapter.push_listing(product, asset_package, copywriting, listing_task)
+        assert result.success is False
+        assert result.error_code == "RETRY_EXHAUSTED"
 
-    def test_400_raises_permanent(self, push_config: PushConfig) -> None:
-        """400 错误应抛 PermanentPushError。"""
-        adapter = AmazonAdapter(config={}, push_config=push_config)
-        response = _httpx_response(status_code=400, text="bad")
-        with pytest.raises(PermanentPushError):
-            adapter._handle_error_response(response, "push_listing")
+    @pytest.mark.asyncio
+    async def test_400_raises_permanent(
+        self,
+        product: ListingProduct,
+        asset_package: AssetPackage,
+        copywriting: CopywritingPackage,
+        listing_task: ListingTask,
+    ) -> None:
+        """400 错误应归为不可重试并产生 PERMANENT_ERROR。"""
+        adapter, _ = _amazon_adapter(_route_amazon(lambda _request: _response(400, text="bad")))
+        result = await adapter.push_listing(product, asset_package, copywriting, listing_task)
+        assert result.success is False
+        assert result.error_code == "PERMANENT_ERROR"
 
-    def test_other_status_raises_permanent(self, push_config: PushConfig) -> None:
+    @pytest.mark.asyncio
+    async def test_other_status_raises_permanent(
+        self,
+        product: ListingProduct,
+        asset_package: AssetPackage,
+        copywriting: CopywritingPackage,
+        listing_task: ListingTask,
+    ) -> None:
         """403 等其他状态码也视为不可重试。"""
-        adapter = AmazonAdapter(config={}, push_config=push_config)
-        response = _httpx_response(status_code=403, text="forbidden")
-        with pytest.raises(PermanentPushError):
-            adapter._handle_error_response(response, "push_listing")
+        adapter, _ = _amazon_adapter(
+            _route_amazon(lambda _request: _response(403, text="forbidden"))
+        )
+        result = await adapter.push_listing(product, asset_package, copywriting, listing_task)
+        assert result.success is False
+        assert result.error_code == "PERMANENT_ERROR"
 
-    def test_safe_json_invalid_body_returns_empty(self) -> None:
-        """非 JSON 响应体应返回空 dict 而非抛异常。"""
-        response = _httpx_response(status_code=200, text="not json")
-        result = AmazonAdapter._safe_json(response)
-        assert result == {}
+    @pytest.mark.asyncio
+    async def test_safe_json_invalid_body_returns_empty(self) -> None:
+        """非 JSON 响应体在成功删除时应产出空 raw_response 而非异常。"""
+        adapter, _ = _amazon_adapter(
+            _route_amazon(lambda _request: _response(200, text="not json"))
+        )
+        result = await adapter.delete_listing("B0DELETE")
+        assert result.success is True
+        assert result.raw_response == {}
 
-    def test_safe_json_non_dict_returns_empty(self) -> None:
-        """JSON 顶层非 dict 时应返回空 dict。"""
-        request = MagicMock(spec=httpx.Request)
-        request.method = "GET"
-        request.url = httpx.URL("https://example.com")
-        response = httpx.Response(status_code=200, json=["a", "b"], request=request)
-        result = AmazonAdapter._safe_json(response)
-        assert result == {}
+    @pytest.mark.asyncio
+    async def test_safe_json_non_dict_returns_empty(self) -> None:
+        """JSON 顶层非 dict 时 raw_response 应为空 dict。"""
+        adapter, _ = _amazon_adapter(
+            _route_amazon(lambda _request: _response(200, text='["a", "b"]'))
+        )
+        result = await adapter.delete_listing("B0DELETE")
+        assert result.success is True
+        assert result.raw_response == {}
 
 
 # ==================== Shopify 适配器 ====================
@@ -542,15 +599,21 @@ class TestShopifyAuthenticate:
             await adapter.authenticate()
 
     @pytest.mark.asyncio
-    async def test_authenticate_returns_api_key(self) -> None:
-        """认证成功应返回 api_key 并缓存。"""
-        adapter = ShopifyAdapter(
-            config={"api_key": FAKE_API_KEY},
-            push_config=PushConfig(rate_limit_rpm=0),
+    async def test_authenticate_returns_api_key(
+        self,
+        product: ListingProduct,
+        asset_package: AssetPackage,
+        copywriting: CopywritingPackage,
+        listing_task: ListingTask,
+    ) -> None:
+        """认证成功应返回 api_key，后续请求携带该令牌。"""
+        adapter, requests = _shopify_adapter(
+            lambda _request: _shopify_graphql_response(_product_create_data())
         )
         token = await adapter.authenticate()
         assert token == FAKE_API_KEY
-        assert adapter._auth_token == FAKE_API_KEY
+        await adapter.push_listing(product, asset_package, copywriting, listing_task)
+        assert requests[0].headers.get("X-Shopify-Access-Token") == FAKE_API_KEY
 
 
 class TestShopifyShapeMapping:
@@ -599,20 +662,53 @@ class TestShopifyShapeMapping:
         assert "<script>" not in result["body_html"]
         assert "&lt;script&gt;" in result["body_html"]
 
-    def test_generate_handle_sanitizes_special_chars(self) -> None:
+    @pytest.mark.asyncio
+    async def test_generate_handle_sanitizes_special_chars(
+        self,
+        asset_package: AssetPackage,
+        copywriting: CopywritingPackage,
+        listing_task: ListingTask,
+    ) -> None:
         """handle 生成应去掉非法字符并压缩连字符。"""
+        adapter, requests = _shopify_adapter(
+            lambda _request: _shopify_graphql_response(_product_create_data())
+        )
         product = ListingProduct(sku="S1", title="  Hello,  World!! -- Test  ")
-        handle = ShopifyAdapter._generate_handle(product)
-        assert handle == "hello-world-test"
+        result = await adapter.push_listing(product, asset_package, copywriting, listing_task)
+        assert result.success is True
+        product_input = _request_body(requests[0])["variables"]["input"]
+        assert product_input["handle"] == "hello-world-test"
 
-    def test_generate_handle_empty_title_fallback(self) -> None:
+    @pytest.mark.asyncio
+    async def test_generate_handle_empty_title_fallback(
+        self,
+        asset_package: AssetPackage,
+        copywriting: CopywritingPackage,
+        listing_task: ListingTask,
+    ) -> None:
         """标题为空白时 handle 兜底为 product。"""
+        adapter, requests = _shopify_adapter(
+            lambda _request: _shopify_graphql_response(_product_create_data())
+        )
         product = ListingProduct(sku="S1", title="   ")
-        assert ShopifyAdapter._generate_handle(product) == "product"
+        result = await adapter.push_listing(product, asset_package, copywriting, listing_task)
+        assert result.success is True
+        product_input = _request_body(requests[0])["variables"]["input"]
+        assert product_input["handle"] == "product"
 
-    def test_escape_html_empty_string(self) -> None:
-        """空字符串转义应返回空字符串。"""
-        assert ShopifyAdapter._escape_html("") == ""
+    @pytest.mark.asyncio
+    async def test_escape_html_empty_string(self) -> None:
+        """空 bullet point 转义后仍产出空列表项。"""
+        adapter = ShopifyAdapter(config={}, push_config=PushConfig(rate_limit_rpm=0))
+        copy = CopywritingPackage(
+            listing_task_id=1,
+            platform=Platform.SHOPIFY,
+            title="Title",
+            bullet_points=[""],
+            description="desc",
+        )
+        result = await adapter.transform_copywriting(copy)
+        assert "<li></li>" in result["body_html"]
 
 
 class TestShopifyPushUpdateDelete:
@@ -627,30 +723,17 @@ class TestShopifyPushUpdateDelete:
         listing_task: ListingTask,
     ) -> None:
         """未缓存令牌时 push 应先认证，成功后返回 listing_id 与 url。"""
-        adapter = ShopifyAdapter(
-            config={
-                "shop_url": "https://cov.myshopify.com",
-                "api_key": FAKE_API_KEY,
-            },
-            push_config=PushConfig(max_retries=1, retry_base_delay=0.01, rate_limit_rpm=0),
+        adapter, requests = _shopify_adapter(
+            lambda _request: _shopify_graphql_response(_product_create_data())
         )
-        graphql_response = {
-            "data": {
-                "productCreate": {
-                    "product": {"id": "gid://shopify/Product/1", "handle": "cov"},
-                    "userErrors": [],
-                }
-            }
-        }
-        with patch.object(
-            adapter, "_execute_graphql", new=AsyncMock(return_value=graphql_response)
-        ) as mock_exec:
-            result = await adapter.push_listing(product, asset_package, copywriting, listing_task)
+        result = await adapter.push_listing(product, asset_package, copywriting, listing_task)
         assert result.success is True
         assert result.listing_id == "gid://shopify/Product/1"
         assert result.url == "https://cov.myshopify.com/products/cov"
-        assert adapter._auth_token == "shpat_key"
-        mock_exec.assert_awaited_once()
+        assert len(requests) == 1
+        assert requests[0].headers.get("X-Shopify-Access-Token") == FAKE_API_KEY
+        product_input = _request_body(requests[0])["variables"]["input"]
+        assert product_input["title"] == copywriting.title
 
     @pytest.mark.asyncio
     async def test_push_user_errors_maps_to_permanent_error(
@@ -661,25 +744,20 @@ class TestShopifyPushUpdateDelete:
         listing_task: ListingTask,
     ) -> None:
         """GraphQL userErrors 应在 push 层映射为 PERMANENT_ERROR。"""
-        adapter = ShopifyAdapter(
-            config={"shop_url": "https://cov.myshopify.com", "api_key": "k"},
-            push_config=PushConfig(max_retries=1, retry_base_delay=0.01, rate_limit_rpm=0),
-        )
-        adapter._auth_token = FAKE_AUTH_TOKEN_BRIEF
-        graphql_response = {
-            "data": {
-                "productCreate": {
-                    "product": None,
-                    "userErrors": [{"field": ["title"], "message": "too long"}],
+        adapter, requests = _shopify_adapter(
+            lambda _request: _shopify_graphql_response(
+                {
+                    "productCreate": {
+                        "product": None,
+                        "userErrors": [{"field": ["title"], "message": "too long"}],
+                    }
                 }
-            }
-        }
-        with patch.object(
-            adapter, "_execute_graphql", new=AsyncMock(return_value=graphql_response)
-        ):
-            result = await adapter.push_listing(product, asset_package, copywriting, listing_task)
+            )
+        )
+        result = await adapter.push_listing(product, asset_package, copywriting, listing_task)
         assert result.success is False
         assert result.error_code == "PERMANENT_ERROR"
+        assert len(requests) == 1
 
     @pytest.mark.asyncio
     async def test_push_retryable_maps_to_retry_exhausted(
@@ -690,19 +768,11 @@ class TestShopifyPushUpdateDelete:
         listing_task: ListingTask,
     ) -> None:
         """可重试错误重试耗尽后应映射为 RETRY_EXHAUSTED。"""
-        adapter = ShopifyAdapter(
-            config={"shop_url": "https://cov.myshopify.com", "api_key": "k"},
-            push_config=PushConfig(max_retries=1, retry_base_delay=0.01, rate_limit_rpm=0),
-        )
-        adapter._auth_token = FAKE_AUTH_TOKEN_BRIEF
-        with patch.object(
-            adapter,
-            "_execute_graphql",
-            new=AsyncMock(side_effect=RetryablePushError("rate limited")),
-        ):
-            result = await adapter.push_listing(product, asset_package, copywriting, listing_task)
+        adapter, requests = _shopify_adapter(lambda _request: _response(429, text="rate limited"))
+        result = await adapter.push_listing(product, asset_package, copywriting, listing_task)
         assert result.success is False
         assert result.error_code == "RETRY_EXHAUSTED"
+        assert len(requests) == 2
 
     @pytest.mark.asyncio
     async def test_update_listing_success(
@@ -712,29 +782,25 @@ class TestShopifyPushUpdateDelete:
         copywriting: CopywritingPackage,
     ) -> None:
         """productUpdate 成功应保留 existing_id（响应无 id 时）。"""
-        adapter = ShopifyAdapter(
-            config={"shop_url": "https://cov.myshopify.com", "api_key": "k"},
-            push_config=PushConfig(max_retries=1, retry_base_delay=0.01, rate_limit_rpm=0),
-        )
-        adapter._auth_token = FAKE_AUTH_TOKEN_BRIEF
-        graphql_response = {
-            "data": {
-                "productUpdate": {
-                    "product": {"id": "gid://shopify/Product/9"},
-                    "userErrors": [],
+        adapter, requests = _shopify_adapter(
+            lambda _request: _shopify_graphql_response(
+                {
+                    "productUpdate": {
+                        "product": {"id": "gid://shopify/Product/9"},
+                        "userErrors": [],
+                    }
                 }
-            }
-        }
-        with patch.object(
-            adapter, "_execute_graphql", new=AsyncMock(return_value=graphql_response)
-        ) as mock_exec:
-            result = await adapter.update_listing(
-                "gid://shopify/Product/9", product, asset_package, copywriting
             )
+        )
+        result = await adapter.update_listing(
+            "gid://shopify/Product/9", product, asset_package, copywriting
+        )
         assert result.success is True
         assert result.listing_id == "gid://shopify/Product/9"
         assert result.url is None  # 响应无 handle
-        mock_exec.assert_awaited_once()
+        assert len(requests) == 1
+        product_input = _request_body(requests[0])["variables"]["input"]
+        assert product_input["id"] == "gid://shopify/Product/9"
 
     @pytest.mark.asyncio
     async def test_update_listing_permanent_error(
@@ -744,214 +810,224 @@ class TestShopifyPushUpdateDelete:
         copywriting: CopywritingPackage,
     ) -> None:
         """update userErrors 应映射为 PERMANENT_ERROR。"""
-        adapter = ShopifyAdapter(
-            config={"shop_url": "https://cov.myshopify.com", "api_key": "k"},
-            push_config=PushConfig(max_retries=1, retry_base_delay=0.01, rate_limit_rpm=0),
-        )
-        adapter._auth_token = FAKE_AUTH_TOKEN_BRIEF
-        graphql_response = {
-            "data": {
-                "productUpdate": {
-                    "product": None,
-                    "userErrors": [{"field": ["id"], "message": "not found"}],
+        adapter, _ = _shopify_adapter(
+            lambda _request: _shopify_graphql_response(
+                {
+                    "productUpdate": {
+                        "product": None,
+                        "userErrors": [{"field": ["id"], "message": "not found"}],
+                    }
                 }
-            }
-        }
-        with patch.object(
-            adapter, "_execute_graphql", new=AsyncMock(return_value=graphql_response)
-        ):
-            result = await adapter.update_listing(
-                "gid://shopify/Product/9", product, asset_package, copywriting
             )
+        )
+        result = await adapter.update_listing(
+            "gid://shopify/Product/9", product, asset_package, copywriting
+        )
         assert result.success is False
         assert result.error_code == "PERMANENT_ERROR"
 
     @pytest.mark.asyncio
     async def test_delete_listing_success(self) -> None:
         """productDelete 无 userErrors 应返回 success。"""
-        adapter = ShopifyAdapter(
-            config={"shop_url": "https://cov.myshopify.com", "api_key": "k"},
-            push_config=PushConfig(max_retries=1, retry_base_delay=0.01, rate_limit_rpm=0),
+        adapter, requests = _shopify_adapter(
+            lambda _request: _shopify_graphql_response(
+                {"productDelete": {"deletedProductId": "gid://shopify/Product/1"}}
+            )
         )
-        adapter._auth_token = FAKE_AUTH_TOKEN_BRIEF
-        graphql_response = {
-            "data": {"productDelete": {"deletedProductId": "gid://shopify/Product/1"}}
-        }
-        with patch.object(
-            adapter, "_execute_graphql", new=AsyncMock(return_value=graphql_response)
-        ):
-            result = await adapter.delete_listing("gid://shopify/Product/1")
+        result = await adapter.delete_listing("gid://shopify/Product/1")
         assert result.success is True
         assert result.listing_id == "gid://shopify/Product/1"
+        assert _request_body(requests[0])["variables"]["id"] == "gid://shopify/Product/1"
 
     @pytest.mark.asyncio
     async def test_delete_listing_user_errors_raises_permanent(self) -> None:
         """productDelete 的 userErrors 应在重试包装后映射为 PERMANENT_ERROR。"""
-        adapter = ShopifyAdapter(
-            config={"shop_url": "https://cov.myshopify.com", "api_key": "k"},
-            push_config=PushConfig(max_retries=1, retry_base_delay=0.01, rate_limit_rpm=0),
-        )
-        adapter._auth_token = FAKE_AUTH_TOKEN_BRIEF
-        graphql_response = {
-            "data": {
-                "productDelete": {
-                    "deletedProductId": None,
-                    "userErrors": [{"field": ["id"], "message": "not found"}],
+        adapter, _ = _shopify_adapter(
+            lambda _request: _shopify_graphql_response(
+                {
+                    "productDelete": {
+                        "deletedProductId": None,
+                        "userErrors": [{"field": ["id"], "message": "not found"}],
+                    }
                 }
-            }
-        }
-        with patch.object(
-            adapter, "_execute_graphql", new=AsyncMock(return_value=graphql_response)
-        ):
-            result = await adapter.delete_listing("gid://shopify/Product/1")
+            )
+        )
+        result = await adapter.delete_listing("gid://shopify/Product/1")
         assert result.success is False
         assert result.error_code == "PERMANENT_ERROR"
 
 
 class TestShopifyGraphqlExecution:
-    """Shopify _execute_graphql 状态码与 cost tracking 测试。"""
+    """Shopify GraphQL 状态码与 cost tracking 测试。"""
 
     @pytest.mark.asyncio
-    async def test_cost_tracking_header_parsed(self) -> None:
+    async def test_cost_tracking_header_parsed(
+        self,
+        product: ListingProduct,
+        asset_package: AssetPackage,
+        copywriting: CopywritingPackage,
+        listing_task: ListingTask,
+    ) -> None:
         """X-Shopify-Shop-Api-Call-Limit 头应解析出剩余额度。"""
-        adapter = ShopifyAdapter(
-            config={"shop_url": "https://cov.myshopify.com", "api_key": "k"},
-            push_config=PushConfig(rate_limit_rpm=0),
+        adapter, _ = _shopify_adapter(
+            lambda _request: _shopify_graphql_response(
+                _product_create_data(),
+                headers={"X-Shopify-Shop-Api-Call-Limit": "32/40"},
+            )
         )
-        adapter._auth_token = FAKE_AUTH_TOKEN_BRIEF
-        response = _httpx_response(
-            status_code=200,
-            json_data={"data": {"shop": {"name": "cov"}}},
-            headers={"X-Shopify-Shop-Api-Call-Limit": "32/40"},
-        )
-        with patch.object(adapter, "_get_client", return_value=_mock_client(response)):
-            result = await adapter._execute_graphql("query { shop { name } }")
-        assert result["data"]["shop"]["name"] == "cov"
-        assert adapter._graphql_cost_remaining == 40.0
+        result = await adapter.push_listing(product, asset_package, copywriting, listing_task)
+        assert result.success is True
+        assert adapter.graphql_cost_remaining == 40.0
 
     @pytest.mark.asyncio
-    async def test_cost_tracking_malformed_header_ignored(self) -> None:
+    async def test_cost_tracking_malformed_header_ignored(
+        self,
+        product: ListingProduct,
+        asset_package: AssetPackage,
+        copywriting: CopywritingPackage,
+        listing_task: ListingTask,
+    ) -> None:
         """畸形的 cost 头不应导致请求失败。"""
-        adapter = ShopifyAdapter(
-            config={"shop_url": "https://cov.myshopify.com", "api_key": "k"},
-            push_config=PushConfig(rate_limit_rpm=0),
+        adapter, _ = _shopify_adapter(
+            lambda _request: _shopify_graphql_response(
+                _product_create_data(),
+                headers={"X-Shopify-Shop-Api-Call-Limit": "bad-format"},
+            )
         )
-        adapter._auth_token = FAKE_AUTH_TOKEN_BRIEF
-        response = _httpx_response(
-            status_code=200,
-            json_data={"data": {}},
-            headers={"X-Shopify-Shop-Api-Call-Limit": "bad-format"},
-        )
-        with patch.object(adapter, "_get_client", return_value=_mock_client(response)):
-            result = await adapter._execute_graphql("query { x }")
-        assert result == {"data": {}}
-        assert adapter._graphql_cost_remaining is None
+        result = await adapter.push_listing(product, asset_package, copywriting, listing_task)
+        assert result.success is True
+        assert adapter.graphql_cost_remaining is None
 
     @pytest.mark.asyncio
-    async def test_status_429_raises_retryable(self) -> None:
-        """HTTP 429 应抛 RetryablePushError。"""
-        adapter = ShopifyAdapter(
-            config={"shop_url": "https://cov.myshopify.com", "api_key": "k"},
-            push_config=PushConfig(rate_limit_rpm=0),
-        )
-        adapter._auth_token = FAKE_AUTH_TOKEN_BRIEF
-        response = _httpx_response(status_code=429, text="limited")
-        with (
-            patch.object(adapter, "_get_client", return_value=_mock_client(response)),
-            pytest.raises(RetryablePushError, match="rate limited"),
-        ):
-            await adapter._execute_graphql("query { x }")
+    async def test_status_429_raises_retryable(
+        self,
+        product: ListingProduct,
+        asset_package: AssetPackage,
+        copywriting: CopywritingPackage,
+        listing_task: ListingTask,
+    ) -> None:
+        """HTTP 429 应视为可重试并最终产生 RETRY_EXHAUSTED。"""
+        adapter, _ = _shopify_adapter(lambda _request: _response(429, text="limited"))
+        result = await adapter.push_listing(product, asset_package, copywriting, listing_task)
+        assert result.success is False
+        assert result.error_code == "RETRY_EXHAUSTED"
 
     @pytest.mark.asyncio
-    async def test_non_dict_json_raises_permanent(self) -> None:
-        """JSON 顶层非 dict 应抛 PermanentPushError。"""
-        adapter = ShopifyAdapter(
-            config={"shop_url": "https://cov.myshopify.com", "api_key": "k"},
-            push_config=PushConfig(rate_limit_rpm=0),
-        )
-        adapter._auth_token = FAKE_AUTH_TOKEN_BRIEF
-        request = MagicMock(spec=httpx.Request)
-        request.method = "POST"
-        request.url = httpx.URL("https://example.com")
-        response = httpx.Response(status_code=200, json=["list"], request=request)
-        with (
-            patch.object(adapter, "_get_client", return_value=_mock_client(response)),
-            pytest.raises(PermanentPushError, match="not a JSON object"),
-        ):
-            await adapter._execute_graphql("query { x }")
+    async def test_non_dict_json_raises_permanent(
+        self,
+        product: ListingProduct,
+        asset_package: AssetPackage,
+        copywriting: CopywritingPackage,
+        listing_task: ListingTask,
+    ) -> None:
+        """JSON 顶层非 dict 应产生 PERMANENT_ERROR。"""
+        adapter, _ = _shopify_adapter(lambda _request: _response(200, text='["list"]'))
+        result = await adapter.push_listing(product, asset_package, copywriting, listing_task)
+        assert result.success is False
+        assert result.error_code == "PERMANENT_ERROR"
 
     @pytest.mark.asyncio
-    async def test_graphql_cost_limit_raises_retryable(self) -> None:
-        """GraphQL cost 余额耗尽应抛 RetryablePushError。"""
-        adapter = ShopifyAdapter(
-            config={"shop_url": "https://cov.myshopify.com", "api_key": "k"},
-            push_config=PushConfig(rate_limit_rpm=0),
-        )
-        adapter._auth_token = FAKE_AUTH_TOKEN_BRIEF
-        response = _httpx_response(
-            status_code=200,
-            json_data={
-                "data": {},
-                "extensions": {"cost": {"throttleStatus": {"currentlyAvailable": 0}}},
-            },
-        )
-        with (
-            patch.object(adapter, "_get_client", return_value=_mock_client(response)),
-            pytest.raises(RetryablePushError, match="cost limit"),
-        ):
-            await adapter._execute_graphql("query { x }")
+    async def test_graphql_cost_limit_raises_retryable(
+        self,
+        product: ListingProduct,
+        asset_package: AssetPackage,
+        copywriting: CopywritingPackage,
+        listing_task: ListingTask,
+    ) -> None:
+        """GraphQL cost 余额耗尽应视为可重试并最终产生 RETRY_EXHAUSTED。"""
+        throttle_response = {
+            "data": {},
+            "extensions": {"cost": {"throttleStatus": {"currentlyAvailable": 0}}},
+        }
+        adapter, _ = _shopify_adapter(lambda _request: _response(200, json_data=throttle_response))
+        result = await adapter.push_listing(product, asset_package, copywriting, listing_task)
+        assert result.success is False
+        assert result.error_code == "RETRY_EXHAUSTED"
 
     @pytest.mark.asyncio
-    async def test_network_error_wrapped_as_retryable(self) -> None:
-        """底层网络异常应包装为 RetryablePushError。"""
-        adapter = ShopifyAdapter(
-            config={"shop_url": "https://cov.myshopify.com", "api_key": "k"},
-            push_config=PushConfig(rate_limit_rpm=0),
-        )
-        adapter._auth_token = FAKE_AUTH_TOKEN_BRIEF
-        client = AsyncMock()
-        client.post = AsyncMock(side_effect=ConnectionError("down"))
-        with (
-            patch.object(adapter, "_get_client", return_value=client),
-            pytest.raises(RetryablePushError, match="GraphQL request error"),
-        ):
-            await adapter._execute_graphql("query { x }")
+    async def test_network_error_wrapped_as_retryable(
+        self,
+        product: ListingProduct,
+        asset_package: AssetPackage,
+        copywriting: CopywritingPackage,
+        listing_task: ListingTask,
+    ) -> None:
+        """底层网络异常应视为可重试并最终产生 RETRY_EXHAUSTED。"""
+
+        def raise_connection(request: httpx.Request) -> httpx.Response:
+            raise ConnectionError("down")
+
+        adapter, _ = _shopify_adapter(raise_connection)
+        result = await adapter.push_listing(product, asset_package, copywriting, listing_task)
+        assert result.success is False
+        assert result.error_code == "RETRY_EXHAUSTED"
 
 
 class TestShopifyProductInput:
     """Shopify ProductInput 构建测试。"""
 
-    def test_product_input_includes_id_when_updating(self) -> None:
+    @pytest.mark.asyncio
+    async def test_product_input_includes_id_when_updating(self) -> None:
         """更新时 ProductInput 应包含 id 字段。"""
-        adapter = ShopifyAdapter(
-            config={"shop_url": "https://cov.myshopify.com", "api_key": "k"},
-            push_config=PushConfig(rate_limit_rpm=0),
+        adapter, requests = _shopify_adapter(
+            lambda _request: _shopify_graphql_response(
+                {
+                    "productUpdate": {
+                        "product": {"id": "gid://shopify/Product/5"},
+                        "userErrors": [],
+                    }
+                }
+            )
         )
         product = ListingProduct(
             sku="S1", title="Title", brand="B", category="C", price=Decimal("9.99")
         )
-        result = adapter._build_product_input(
-            product,
-            {"images": [{"src": "https://x/1.jpg"}]},
-            {"title": "T", "body_html": "H"},
-            product_id="gid://shopify/Product/5",
+        assets = AssetPackage(
+            listing_task_id=1,
+            platform=Platform.SHOPIFY,
+            main_image="https://x/1.jpg",
+            variant_images=[],
         )
-        assert result["id"] == "gid://shopify/Product/5"
-        assert result["images"] == [{"src": "https://x/1.jpg"}]
-        assert result["variants"][0]["price"] == "9.99"
+        copy = CopywritingPackage(
+            listing_task_id=1,
+            platform=Platform.SHOPIFY,
+            title="T",
+            description="H",
+        )
+        result = await adapter.update_listing("gid://shopify/Product/5", product, assets, copy)
+        assert result.success is True
+        product_input = _request_body(requests[0])["variables"]["input"]
+        assert product_input["id"] == "gid://shopify/Product/5"
+        assert product_input["images"] == [{"src": "https://x/1.jpg"}]
+        assert product_input["variants"][0]["price"] == "9.99"
 
-    def test_product_input_omits_images_when_empty(self) -> None:
+    @pytest.mark.asyncio
+    async def test_product_input_omits_images_when_empty(
+        self,
+        listing_task: ListingTask,
+    ) -> None:
         """无图片时 ProductInput 不应包含 images 键。"""
-        adapter = ShopifyAdapter(
-            config={"shop_url": "https://cov.myshopify.com", "api_key": "k"},
-            push_config=PushConfig(rate_limit_rpm=0),
+        adapter, requests = _shopify_adapter(
+            lambda _request: _shopify_graphql_response(_product_create_data())
         )
         product = ListingProduct(sku="S1", title="Title")
-        result = adapter._build_product_input(
-            product, {"images": []}, {"title": "T", "body_html": "H"}
+        assets = AssetPackage(
+            listing_task_id=1,
+            platform=Platform.SHOPIFY,
+            main_image=None,
+            variant_images=[],
         )
-        assert "images" not in result
-        assert "id" not in result
+        copy = CopywritingPackage(
+            listing_task_id=1,
+            platform=Platform.SHOPIFY,
+            title="T",
+            description="H",
+        )
+        result = await adapter.push_listing(product, assets, copy, listing_task)
+        assert result.success is True
+        product_input = _request_body(requests[0])["variables"]["input"]
+        assert "images" not in product_input
+        assert "id" not in product_input
 
 
 # ==================== eBay 适配器 ====================
@@ -970,11 +1046,11 @@ class TestEbayFailurePaths:
     ) -> None:
         """push 网络异常应返回 success=False 而非抛出。"""
         adapter = EbayAdapter(config={"client_id": FAKE_CLIENT_ID}, push_config=PushConfig())
-        adapter._auth_token = FAKE_AUTH_TOKEN
         with patch(
             "src.agents.listing_ebay_adapter.requests.post",
-            side_effect=ConnectionError("down"),
+            side_effect=[_ebay_token_response(), ConnectionError("down")],
         ):
+            await adapter.authenticate()
             result = await adapter.push_listing(product, asset_package, copywriting, listing_task)
         assert result.success is False
         assert result.platform == Platform.EBAY
@@ -989,11 +1065,11 @@ class TestEbayFailurePaths:
     ) -> None:
         """update 网络异常应返回 success=False。"""
         adapter = EbayAdapter(config={"client_id": FAKE_CLIENT_ID}, push_config=PushConfig())
-        adapter._auth_token = FAKE_AUTH_TOKEN
         with patch(
             "src.agents.listing_ebay_adapter.requests.post",
-            side_effect=ConnectionError("down"),
+            side_effect=[_ebay_token_response(), ConnectionError("down")],
         ):
+            await adapter.authenticate()
             result = await adapter.update_listing("12345", product, asset_package, copywriting)
         assert result.success is False
         assert result.platform == Platform.EBAY
@@ -1002,11 +1078,11 @@ class TestEbayFailurePaths:
     async def test_delete_listing_network_error_returns_failure(self) -> None:
         """delete 网络异常应返回 success=False。"""
         adapter = EbayAdapter(config={"client_id": FAKE_CLIENT_ID}, push_config=PushConfig())
-        adapter._auth_token = FAKE_AUTH_TOKEN
         with patch(
             "src.agents.listing_ebay_adapter.requests.post",
-            side_effect=ConnectionError("down"),
+            side_effect=[_ebay_token_response(), ConnectionError("down")],
         ):
+            await adapter.authenticate()
             result = await adapter.delete_listing("12345")
         assert result.success is False
         assert result.platform == Platform.EBAY
@@ -1015,7 +1091,14 @@ class TestEbayFailurePaths:
 class TestEbayXmlParsing:
     """eBay XML 响应解析测试（含无命名空间回退）。"""
 
-    def test_parse_response_without_namespace(self) -> None:
+    @pytest.mark.asyncio
+    async def test_parse_response_without_namespace(
+        self,
+        product: ListingProduct,
+        asset_package: AssetPackage,
+        copywriting: CopywritingPackage,
+        listing_task: ListingTask,
+    ) -> None:
         """无命名空间的 XML 应正确解析 Ack 与 Errors。"""
         xml = """<?xml version="1.0" encoding="utf-8"?>
         <AddItemResponse>
@@ -1025,12 +1108,26 @@ class TestEbayXmlParsing:
           </Errors>
         </AddItemResponse>
         """
-        ack, item_id, errors = EbayAdapter._parse_xml_response(xml)
-        assert ack == "Failure"
-        assert item_id is None
-        assert errors == ["Invalid title"]
+        adapter = EbayAdapter(config={"client_id": FAKE_CLIENT_ID}, push_config=PushConfig())
+        with patch(
+            "src.agents.listing_ebay_adapter.requests.post",
+            side_effect=[_ebay_token_response(), _ebay_xml_response(xml)],
+        ):
+            await adapter.authenticate()
+            result = await adapter.push_listing(product, asset_package, copywriting, listing_task)
+        assert result.success is False
+        assert result.listing_id is None
+        assert result.error == "Invalid title"
+        assert result.raw_response == {"Ack": "Failure", "Errors": ["Invalid title"]}
 
-    def test_parse_response_with_namespace(self) -> None:
+    @pytest.mark.asyncio
+    async def test_parse_response_with_namespace(
+        self,
+        product: ListingProduct,
+        asset_package: AssetPackage,
+        copywriting: CopywritingPackage,
+        listing_task: ListingTask,
+    ) -> None:
         """带命名空间的 XML 应优先走命名空间解析路径。"""
         ns = "urn:ebay:apis:eBLBaseComponents"
         xml = f"""<?xml version="1.0" encoding="utf-8"?>
@@ -1039,22 +1136,68 @@ class TestEbayXmlParsing:
           <ItemID>98765</ItemID>
         </AddItemResponse>
         """
-        ack, item_id, errors = EbayAdapter._parse_xml_response(xml)
-        assert ack == "Success"
-        assert item_id == "98765"
-        assert errors == []
+        adapter = EbayAdapter(config={"client_id": FAKE_CLIENT_ID}, push_config=PushConfig())
+        with patch(
+            "src.agents.listing_ebay_adapter.requests.post",
+            side_effect=[_ebay_token_response(), _ebay_xml_response(xml)],
+        ):
+            await adapter.authenticate()
+            result = await adapter.push_listing(product, asset_package, copywriting, listing_task)
+        assert result.success is True
+        assert result.listing_id == "98765"
+        assert result.url == "https://www.ebay.com/itm/98765"
 
-    def test_parse_response_malformed_xml(self) -> None:
+    @pytest.mark.asyncio
+    async def test_parse_response_malformed_xml(
+        self,
+        product: ListingProduct,
+        asset_package: AssetPackage,
+        copywriting: CopywritingPackage,
+        listing_task: ListingTask,
+    ) -> None:
         """XML 解析失败应返回 Failure 而非抛异常。"""
-        ack, item_id, errors = EbayAdapter._parse_xml_response("not xml at all")
-        assert ack == "Failure"
-        assert item_id is None
-        assert any("XML parse error" in e for e in errors)
+        adapter = EbayAdapter(config={"client_id": FAKE_CLIENT_ID}, push_config=PushConfig())
+        with patch(
+            "src.agents.listing_ebay_adapter.requests.post",
+            side_effect=[_ebay_token_response(), _ebay_xml_response("not xml at all")],
+        ):
+            await adapter.authenticate()
+            result = await adapter.push_listing(product, asset_package, copywriting, listing_task)
+        assert result.success is False
+        assert result.listing_id is None
+        assert result.raw_response["Ack"] == "Failure"
+        assert any("XML parse error" in error for error in result.raw_response["Errors"])
 
-    def test_build_pictures_xml_empty(self) -> None:
-        """空图片列表应返回空字符串。"""
-        adapter = EbayAdapter(config={}, push_config=PushConfig())
-        assert adapter._build_pictures_xml([]) == ""
+    @pytest.mark.asyncio
+    async def test_build_pictures_xml_empty(
+        self,
+        product: ListingProduct,
+        copywriting: CopywritingPackage,
+        listing_task: ListingTask,
+    ) -> None:
+        """空图片列表下 AddItem 请求体不应包含 PictureURL 节点。"""
+        xml = """<?xml version="1.0" encoding="utf-8"?>
+        <AddItemResponse>
+          <Ack>Success</Ack>
+          <ItemID>1</ItemID>
+        </AddItemResponse>
+        """
+        adapter = EbayAdapter(config={"client_id": FAKE_CLIENT_ID}, push_config=PushConfig())
+        assets = AssetPackage(
+            listing_task_id=1,
+            platform=Platform.EBAY,
+            main_image=None,
+            variant_images=[],
+        )
+        with patch(
+            "src.agents.listing_ebay_adapter.requests.post",
+            side_effect=[_ebay_token_response(), _ebay_xml_response(xml)],
+        ) as mock_post:
+            await adapter.authenticate()
+            result = await adapter.push_listing(product, assets, copywriting, listing_task)
+        assert result.success is True
+        sent_xml = mock_post.call_args_list[1].kwargs["data"]
+        assert b"<PictureURL>" not in sent_xml
 
 
 # ==================== 基类行为 ====================
@@ -1191,19 +1334,54 @@ class TestBasePlatformAdapterBehavior:
 
     @pytest.mark.asyncio
     async def test_close_releases_client(self) -> None:
-        """close 应关闭并清空 HTTP 客户端。"""
-        adapter = AmazonAdapter(config={}, push_config=PushConfig(rate_limit_rpm=0))
-        client = adapter._get_client()
-        assert adapter._client is client
+        """close 应关闭注入的 HTTP 传输层。"""
+        transport = _CloseTrackingTransport()
+        adapter = AmazonAdapter(
+            config=_amazon_config(),
+            push_config=_fast_push_config(),
+            transport=transport,
+        )
+        await adapter.authenticate()
+        assert transport.closed is False
         await adapter.close()
-        assert adapter._client is None
+        assert transport.closed is True
 
     @pytest.mark.asyncio
-    async def test_get_client_recreates_after_close(self) -> None:
-        """close 后再次获取客户端应创建新实例。"""
-        adapter = AmazonAdapter(config={}, push_config=PushConfig(rate_limit_rpm=0))
-        first = adapter._get_client()
+    async def test_get_client_recreates_after_close(
+        self,
+        product: ListingProduct,
+        asset_package: AssetPackage,
+        copywriting: CopywritingPackage,
+        listing_task: ListingTask,
+    ) -> None:
+        """close 后再次调用公开操作应重建 HTTP 客户端并成功。"""
+        transport = _CloseTrackingTransport()
+        adapter = AmazonAdapter(
+            config=_amazon_config(),
+            push_config=_fast_push_config(),
+            transport=transport,
+        )
+        await adapter.authenticate()
         await adapter.close()
-        second = adapter._get_client()
-        assert second is not first
+        result = await adapter.push_listing(product, asset_package, copywriting, listing_task)
+        assert result.success is True
+        assert result.listing_id == "B0XYZ"
         await adapter.close()
+
+
+class _CloseTrackingTransport(httpx.MockTransport):
+    """记录 aclose 调用的 MockTransport，用于观测客户端关闭行为。"""
+
+    def __init__(self) -> None:
+        super().__init__(self.handle)
+        self.closed = False
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        """LWA 认证返回令牌，其余请求返回推送成功响应。"""
+        if str(request.url) == LWA_TOKEN_URL:
+            return _response(200, json_data={"access_token": "tok", "expires_in": 3600})
+        return _response(201, json_data={"listingId": "B0XYZ"})
+
+    async def aclose(self) -> None:
+        """记录传输层关闭。"""
+        self.closed = True

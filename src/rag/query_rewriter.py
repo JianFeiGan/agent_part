@@ -72,10 +72,14 @@ class QueryRewriter:
         >>> print(result.queries)
     """
 
-    def __init__(self) -> None:
-        """初始化 Query 改写服务。"""
+    def __init__(self, llm: Any = None) -> None:
+        """初始化 Query 改写服务。
+
+        Args:
+            llm: 可选的 LLM 实例（测试注入点），缺省时按配置懒加载。
+        """
         self.settings = get_settings()
-        self._llm: Any = None
+        self._llm: Any = llm
 
     @property
     def llm(self) -> Any:

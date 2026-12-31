@@ -149,7 +149,7 @@ class KnowledgeAgentWorkflow:
         await self._retrieve(state)
 
         # 4. ResultFuser：RRF 融合
-        state.fused_results = self._fuse_results(state.vector_results, state.graph_results)
+        state.fused_results = self.fuse_results(state.vector_results, state.graph_results)
         state.agent_logs.append(
             {
                 "agent": "ResultFuser",
@@ -370,7 +370,7 @@ class KnowledgeAgentWorkflow:
     # ==================== 4. ResultFuser ====================
 
     @staticmethod
-    def _fuse_results(
+    def fuse_results(
         vector_results: list[dict[str, Any]],
         graph_results: list[dict[str, Any]],
     ) -> list[dict[str, Any]]:

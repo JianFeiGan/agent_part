@@ -3,10 +3,11 @@
 Description:
     覆盖 KnowledgeAgentWorkflow 的查询分析、策略路由、检索执行、
     RRF 融合与答案生成行为，以及各阶段的降级分支。
-    LLM 与检索后端全部以桩替换，不发起真实外部调用。
+    LLM 与检索后端全部以桩替换，不发起真实外部调用；
+    LLM 懒加载与融合分支均经公开入口（run / fuse_results）观测。
 @author ganjianfei
-@version 1.0.0
-2026-09-28
+@version 1.1.0
+2026-12-31
 """
 
 from __future__ import annotations
@@ -21,7 +22,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.db.vector_store import SearchResult
 from src.knowledge.agent_workflow import (
-    _ANSWER_FALLBACK,
     INTENT_AGGREGATION,
     INTENT_COMPARISON,
     INTENT_FACT,
@@ -30,6 +30,9 @@ from src.knowledge.agent_workflow import (
     KnowledgeAgentWorkflow,
 )
 from src.rag.graph_search import GraphSearchResult
+
+# 无检索结果时对外返回的兜底回答
+ANSWER_FALLBACK = "未检索到与问题相关的知识库内容。"
 
 # ==================== 测试桩 ====================
 
@@ -394,7 +397,7 @@ class TestRetrieval:
         retriever_logs = [log for log in state.agent_logs if log["agent"] == "Retriever"]
         assert retriever_logs and retriever_logs[0]["status"] == "skipped"
         assert state.fused_results == []
-        assert state.final_answer == _ANSWER_FALLBACK
+        assert state.final_answer == ANSWER_FALLBACK
 
     @pytest.mark.asyncio
     async def test_vector_strategy_queries_vector_only(
@@ -498,7 +501,7 @@ class TestRetrieval:
         state = await env.run("智能手表的产品参数")
 
         assert state.vector_results == []
-        assert state.final_answer == _ANSWER_FALLBACK
+        assert state.final_answer == ANSWER_FALLBACK
 
     @pytest.mark.asyncio
     async def test_graph_failure_degrades_to_empty(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -512,7 +515,7 @@ class TestRetrieval:
         state = await env.run("为什么需要防水设计")
 
         assert state.graph_results == []
-        assert state.final_answer == _ANSWER_FALLBACK
+        assert state.final_answer == ANSWER_FALLBACK
 
     @pytest.mark.asyncio
     async def test_graph_placeholder_context_dropped(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -592,13 +595,13 @@ class TestResultFuser:
         """同 id 双路命中时 RRF 分数累加，排序优于单路次名。
 
         run() 的向量 id 与图谱 id（graph_0）天然不重叠，
-        累加分支只能通过 ResultFuser 的纯函数契约直接验证。
+        累加分支通过公开的 fuse_results 纯函数契约验证。
         """
         shared_vector = {"id": "a", "content": "共享", "score": 0.9, "source": "doc"}
         only_vector = {"id": "b", "content": "独有", "score": 0.8, "source": "doc"}
         shared_graph = {"id": "a", "content": "共享", "score": 1.0, "source": "graph"}
 
-        fused = KnowledgeAgentWorkflow._fuse_results([shared_vector, only_vector], [shared_graph])
+        fused = KnowledgeAgentWorkflow.fuse_results([shared_vector, only_vector], [shared_graph])
 
         assert [item["id"] for item in fused] == ["a", "b"]
         # 1/(60+1) + 1/(60+1) > 1/(60+2)
@@ -629,7 +632,7 @@ class TestAnswerGenerator:
 
         state = await env.run("智能手表的产品参数")
 
-        assert state.final_answer == _ANSWER_FALLBACK
+        assert state.final_answer == ANSWER_FALLBACK
         assert state.sources == []
 
     @pytest.mark.asyncio
@@ -685,7 +688,7 @@ class TestLLMLazyLoad:
     async def test_llm_unavailable_returns_none_and_caches_failure(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """LLM 不可用时返回 None，并缓存失败不再重试。"""
+        """LLM 不可用时走规则/摘录兜底，并缓存失败不再重试。"""
         created = {"count": 0}
 
         class _Provider:
@@ -698,22 +701,30 @@ class TestLLMLazyLoad:
             def create_chat_model(self) -> Any:
                 raise AssertionError("不应创建模型")
 
+        env = _Env(monkeypatch)
         monkeypatch.setattr(
             "src.clients.openai_compatible_llm.SettingsFallbackLLMProvider", _Provider
         )
-        workflow = KnowledgeAgentWorkflow(session=cast(AsyncSession, AsyncMock()), tenant_id="t1")
 
-        first = await workflow._get_llm()
-        second = await workflow._get_llm()
+        first = await env.run("智能手表的产品参数")
+        second = await env.run("智能手表的产品参数")
 
-        assert first is None
-        assert second is None
+        assert first.query_intent == INTENT_FACT
+        assert first.final_answer == ANSWER_FALLBACK
+        assert second.final_answer == ANSWER_FALLBACK
         assert created["count"] == 1
 
     @pytest.mark.asyncio
     async def test_llm_created_once_and_cached(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """LLM 可用时创建一次并复用缓存实例。"""
-        llm = _scripted_llm(["x"])
+        llm = _scripted_llm(
+            [
+                '{"intent": "FACT", "entities": []}',
+                "答案一",
+                '{"intent": "FACT", "entities": []}',
+                "答案二",
+            ]
+        )
         created = {"count": 0}
 
         class _Provider:
@@ -726,30 +737,36 @@ class TestLLMLazyLoad:
             def create_chat_model(self) -> Any:
                 return llm
 
+        env = _Env(monkeypatch, vector_outcome=[_vector_hit(1, "内容", 0.9)])
         monkeypatch.setattr(
             "src.clients.openai_compatible_llm.SettingsFallbackLLMProvider", _Provider
         )
-        workflow = KnowledgeAgentWorkflow(session=cast(AsyncSession, AsyncMock()), tenant_id="t1")
 
-        first = await workflow._get_llm()
-        second = await workflow._get_llm()
+        first = await env.run("智能手表的产品参数")
+        second = await env.run("智能手表的产品参数")
 
-        assert first is llm
-        assert second is llm
+        assert first.final_answer == "答案一"
+        assert second.final_answer == "答案二"
         assert created["count"] == 1
 
     @pytest.mark.asyncio
     async def test_llm_init_exception_returns_none(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """LLM 初始化抛异常时按不可用处理。"""
+        """LLM 初始化抛异常时按不可用处理并缓存失败。"""
+        attempts = {"count": 0}
 
         class _Provider:
             def __init__(self, settings: Any = None) -> None:
+                attempts["count"] += 1
                 raise RuntimeError("provider init failed")
 
+        env = _Env(monkeypatch)
         monkeypatch.setattr(
             "src.clients.openai_compatible_llm.SettingsFallbackLLMProvider", _Provider
         )
-        workflow = KnowledgeAgentWorkflow(session=cast(AsyncSession, AsyncMock()), tenant_id="t1")
 
-        assert await workflow._get_llm() is None
-        assert await workflow._get_llm() is None
+        first = await env.run("智能手表的产品参数")
+        second = await env.run("智能手表的产品参数")
+
+        assert first.query_intent == INTENT_FACT
+        assert second.query_intent == INTENT_FACT
+        assert attempts["count"] == 1

@@ -25,7 +25,7 @@ jobs:
       - name: Mypy
         run: uv run mypy src/
       - name: Pytest
-        run: uv run pytest --cov=src --cov-report=term-missing --cov-fail-under=65
+        run: uv run pytest --cov=src --cov-report=term-missing --cov-fail-under=80
 
   frontend:
     runs-on: ubuntu-latest
