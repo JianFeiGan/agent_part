@@ -5,11 +5,11 @@ Description:
     覆盖创意策划、视觉设计、质量审核三个核心 Agent 及其 RAG 增强变体：
     - LLM JSON 解析（合法 / 围栏 / 夹带说明文字 / 完全非法）与解析失败降级
     - 资产装配缺字段、规格异常、状态异常时的问题标注
-    - 输入校验与异常包装为失败结果
+    - 输入校验与异常包装为失败结果（异常经公开 invoke_llm / get_prompt 注入）
     - RAG 检索成功 / 失败 / 无检索器时的降级路径
 @author ganjianfei
-@version 1.0.0
-2026-09-28
+@version 1.1.0
+2026-12-31
 """
 
 from __future__ import annotations
@@ -124,8 +124,7 @@ def _video(**kwargs: Any) -> GeneratedVideo:
 
 
 def _agent_llm(agent: Any, response: str) -> Any:
-    """注入假 LLM 与文本响应。"""
-    agent._llm = MagicMock()  # noqa: SLF001
+    """注入假 LLM 响应（公开 invoke_llm 入口）。"""
     agent.invoke_llm = AsyncMock(return_value=response)
     return agent
 
@@ -256,7 +255,7 @@ class TestCreativePlanner:
     async def test_execute_error_wrapped(self) -> None:
         """执行异常包装为失败结果。"""
         agent = CreativePlannerAgent(llm=MagicMock(), settings=_settings())
-        agent._generate_creative_plan = AsyncMock(side_effect=RuntimeError("boom"))  # type: ignore[method-assign]
+        agent.invoke_llm = AsyncMock(side_effect=RuntimeError("boom"))
 
         result = await agent.execute(_state())
 
@@ -488,7 +487,7 @@ class TestVisualDesigner:
     async def test_execute_error_wrapped(self) -> None:
         """执行异常包装为失败结果。"""
         agent = self._agent()
-        agent._generate_image_prompts = AsyncMock(side_effect=RuntimeError("boom"))  # type: ignore[method-assign]
+        agent.invoke_llm = AsyncMock(side_effect=RuntimeError("boom"))
 
         state = _state(creative_plan=_creative_plan())
         result = await agent.execute(state)
@@ -654,7 +653,7 @@ class TestQualityReviewer:
     async def test_execute_error_wrapped(self) -> None:
         """执行异常包装为失败结果。"""
         agent = self._agent()
-        agent._review_image = AsyncMock(side_effect=RuntimeError("boom"))  # type: ignore[method-assign]
+        agent.get_prompt = MagicMock(side_effect=RuntimeError("boom"))  # type: ignore[method-assign]
 
         result = await agent.execute(_state(generated_images=[_image()]))
 
@@ -782,7 +781,7 @@ class TestRAGCreativePlanner:
     async def test_execute_error_wrapped(self) -> None:
         """执行异常包装为失败结果。"""
         agent = self._agent()
-        agent._generate_creative_plan_with_rag = AsyncMock(side_effect=RuntimeError("boom"))  # type: ignore[method-assign]
+        agent.invoke_llm = AsyncMock(side_effect=RuntimeError("boom"))
 
         result = await agent.execute(_state())
 
@@ -932,7 +931,7 @@ class TestRAGQualityReviewer:
     async def test_execute_error_wrapped(self) -> None:
         """执行异常包装为失败结果。"""
         agent = self._agent()
-        agent._review_image_with_rag = AsyncMock(side_effect=RuntimeError("boom"))  # type: ignore[method-assign]
+        agent.get_prompt = MagicMock(side_effect=RuntimeError("boom"))  # type: ignore[method-assign]
 
         result = await agent.execute(_state(generated_images=[_image()]))
 
@@ -1331,7 +1330,7 @@ class TestRAGRequirementAnalyzer:
     async def test_execute_error_wrapped(self) -> None:
         """执行异常包装为失败结果。"""
         agent = self._agent()
-        agent._analyze_product_with_rag = AsyncMock(side_effect=RuntimeError("boom"))  # type: ignore[method-assign]
+        agent.invoke_llm = AsyncMock(side_effect=RuntimeError("boom"))
 
         result = await agent.execute(_state())
 

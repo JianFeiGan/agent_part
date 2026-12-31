@@ -82,23 +82,28 @@ class BasePlatformAdapter(ABC):
         _auth_token: 访问令牌。
         _push_config: 推送配置（重试、限流、超时）。
         _client: httpx.AsyncClient 实例（懒加载）。
+        _transport: 可选的 httpx 传输层替身（测试注入点）。
     """
 
     def __init__(
         self,
         config: dict[str, Any] | None = None,
         push_config: PushConfig | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         """初始化适配器。
 
         Args:
             config: 平台配置（API Key, Token 等）。
             push_config: 推送配置（重试、限流、超时）。
+            transport: 可选的 httpx 传输层（如 httpx.MockTransport），
+                默认使用真实网络传输。
         """
         self._config = config or {}
         self._auth_token: str | None = None
         self._push_config = push_config or PushConfig()
         self._client: httpx.AsyncClient | None = None
+        self._transport = transport
 
     def _get_client(self) -> httpx.AsyncClient:
         """获取 httpx.AsyncClient 实例（懒加载）。
@@ -107,7 +112,10 @@ class BasePlatformAdapter(ABC):
             httpx.AsyncClient 实例。
         """
         if self._client is None or self._client.is_closed:
-            self._client = httpx.AsyncClient(timeout=self._push_config.timeout_seconds)
+            self._client = httpx.AsyncClient(
+                timeout=self._push_config.timeout_seconds,
+                transport=self._transport,
+            )
         return self._client
 
     async def close(self) -> None:

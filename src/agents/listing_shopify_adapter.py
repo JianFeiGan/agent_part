@@ -15,6 +15,8 @@ import logging
 import time
 from typing import Any
 
+import httpx
+
 from src.agents.listing_platform_adapter import BasePlatformAdapter, PushConfig, PushResult
 from src.agents.listing_rate_limiter import RateLimiter
 from src.agents.listing_retry import (
@@ -91,20 +93,32 @@ class ShopifyAdapter(BasePlatformAdapter):
         self,
         config: dict[str, Any] | None = None,
         push_config: PushConfig | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         """初始化 Shopify 适配器。
 
         Args:
             config: 平台配置。
             push_config: 推送配置。
+            transport: 可选的 httpx 传输层（如 httpx.MockTransport）。
         """
-        super().__init__(config=config, push_config=push_config)
+        super().__init__(config=config, push_config=push_config, transport=transport)
         self._rate_limiter = RateLimiter(rpm=self._push_config.rate_limit_rpm)
         self._retry_decorator = create_push_retry_decorator(
             max_retries=self._push_config.max_retries,
             base_delay=self._push_config.retry_base_delay,
         )
         self._graphql_cost_remaining: float | None = None
+
+    @property
+    def graphql_cost_remaining(self) -> float | None:
+        """最近一次 GraphQL 响应头报告的操作额度。
+
+        Returns:
+            解析到的额度上限（如 "32/40" 中的 40.0）；
+            尚未收到合法响应头时为 None。
+        """
+        return self._graphql_cost_remaining
 
     async def authenticate(self) -> str:
         """执行 Shopify API Key 认证。

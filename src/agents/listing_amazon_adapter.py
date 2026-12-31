@@ -73,14 +73,16 @@ class AmazonAdapter(BasePlatformAdapter):
         self,
         config: dict[str, Any] | None = None,
         push_config: PushConfig | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         """初始化 Amazon 适配器。
 
         Args:
             config: 平台配置。
             push_config: 推送配置。
+            transport: 可选的 httpx 传输层（如 httpx.MockTransport）。
         """
-        super().__init__(config=config, push_config=push_config)
+        super().__init__(config=config, push_config=push_config, transport=transport)
         self._token_expires_at: float = 0.0
         self._rate_limiter = RateLimiter(rpm=self._push_config.rate_limit_rpm)
         self._retry_decorator = create_push_retry_decorator(
