@@ -1,8 +1,7 @@
 /**
  * 知识库 API。
  *
- * 走真实 `/api/v1/knowledge`（document processor + vector store），
- * 不要使用 `/knowledge/graphs` 的内存占位实现。
+ * 走真实 `/api/v1/knowledge`（document processor + vector store）。
  * 返回值为 `ApiResponse.data`。
  */
 import request from './index'

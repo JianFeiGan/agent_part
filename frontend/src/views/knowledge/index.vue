@@ -147,7 +147,7 @@ import type { DocType, KnowledgeDocument, KnowledgeStats } from '@/types/knowled
 import { formatTime } from '@/utils/format'
 import PageState from '@/components/PageState.vue'
 
-/** 知识库管理：对接真实 /knowledge API（非 graphs 占位） */
+/** 知识库管理：对接真实 /knowledge API */
 const router = useRouter()
 
 const loading = ref(false)
