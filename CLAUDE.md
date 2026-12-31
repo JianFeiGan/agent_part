@@ -93,7 +93,7 @@ Docker：`docker compose up -d`（app :8000 / frontend :3000 / postgres pgvector
 - **`get_settings()` 是 `lru_cache` 单例**：改环境变量后必须 `get_settings.cache_clear()`，否则读不到新值。
 - **Postgres 连接串由 `POSTGRES_*` 分项拼出**（`settings.postgres_url` property），**没有** `DATABASE_URL` 字段。`docker-compose.yml` 已改为注入 `POSTGRES_HOST=postgres` 等分项；勿再传无效的 `DATABASE_URL`。Alembic 的 `env.py` 里"支持 DATABASE_URL 覆盖"的注释同样是过期信息，真实来源就是 `settings.postgres_url`。
 - **`src/knowledge/graph.py` 是占位实现**（docstring 明说），真实图谱在 `src/rag/graph_builder.py` / `graph_search.py` / `graph_memory.py`。
-- **前端知识库管理必须用 `/api/v1/knowledge` documents，不要调 `/api/v1/knowledge/graphs`**——后者已标 `deprecated=True`，是进程内内存占位。
+- **前端知识库管理必须用 `/api/v1/knowledge` documents**——旧的 `/api/v1/knowledge/graphs*` 内存占位端点与检索页废弃模式已移除。
 
 ## Agent skills
 

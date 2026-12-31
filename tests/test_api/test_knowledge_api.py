@@ -97,3 +97,53 @@ class TestKnowledgeSearchAPI:
         assert response.status_code == 200
         data = response.json()
         assert data["code"] == 200
+
+
+class TestLegacyKnowledgeGraphEndpointsRemoved:
+    """已移除的旧图谱内存占位端点契约测试。"""
+
+    @pytest.mark.parametrize(
+        ("method", "path", "payload"),
+        [
+            ("GET", "/api/v1/knowledge/graphs", None),
+            ("POST", "/api/v1/knowledge/graphs", {"name": "测试图谱"}),
+            (
+                "POST",
+                "/api/v1/knowledge/graphs/kg_1/documents",
+                {"title": "标题", "content": "内容"},
+            ),
+            ("POST", "/api/v1/knowledge/search/hybrid", {"query": "品牌规范"}),
+            ("POST", "/api/v1/knowledge/agent/query", {"query": "品牌规范"}),
+        ],
+    )
+    def test_legacy_endpoint_returns_404(
+        self,
+        client: TestClient,
+        method: str,
+        path: str,
+        payload: dict[str, object] | None,
+    ) -> None:
+        """旧端点已移除，访问返回 404。"""
+        response = client.request(method, path, json=payload)
+
+        assert response.status_code == 404
+
+    def test_openapi_has_real_knowledge_routes_only(self, client: TestClient) -> None:
+        """OpenAPI 不再暴露旧端点，真实文档与检索路由保留。"""
+        response = client.get("/openapi.json")
+
+        assert response.status_code == 200
+        paths = response.json()["paths"]
+        assert "/api/v1/knowledge/documents" in paths
+        assert "/api/v1/knowledge/search" in paths
+        removed_paths = [
+            path
+            for path in paths
+            if path.startswith("/api/v1/knowledge/graphs")
+            or path
+            in {
+                "/api/v1/knowledge/search/hybrid",
+                "/api/v1/knowledge/agent/query",
+            }
+        ]
+        assert removed_paths == []
